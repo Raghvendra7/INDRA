@@ -1,0 +1,8 @@
+fn add(a: Int, b: Int): Int { a + b }
+
+fn square(n: Int): Int { n * n }
+
+fn main() {
+    print(add(2, 3))
+    print(square(add(1, 3)))
+}

@@ -1,0 +1,18 @@
+{
+  "code": "E0004",
+  "severity": "error",
+  "message": "non-exhaustive match: missing `Blue`",
+  "span": {
+    "file": "E0004_non_exhaustive.ind",
+    "start": [
+      4,
+      5
+    ],
+    "end": [
+      7,
+      6
+    ]
+  },
+  "causes": [],
+  "fixes": []
+}

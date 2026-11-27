@@ -1,0 +1,20 @@
+fn positive(n: Int): Result<Int, String> {
+    if n > 0 { Ok(n) } else { Err("not positive") }
+}
+
+fn double(n: Int): Result<Int, String> {
+    let v = positive(n)?
+    Ok(v * 2)
+}
+
+fn show(r: Result<Int, String>) {
+    match r {
+        Ok(v) => print("ok {v}"),
+        Err(e) => print("error: {e}"),
+    }
+}
+
+fn main() {
+    show(double(4))
+    show(double(-1))
+}

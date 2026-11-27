@@ -1,0 +1,5 @@
+fn main() {
+    for i of 0..4 {
+        print(i * i)
+    }
+}

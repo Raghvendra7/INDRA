@@ -1,0 +1,15 @@
+enum Shape { Square(Int), Rect(Int, Int), Empty }
+
+fn area(s: Shape): Int {
+    match s {
+        Square(n) => n * n,
+        Rect(w, h) => w * h,
+        Empty => 0,
+    }
+}
+
+fn main() {
+    print(area(Shape.Square(4)))
+    print(area(Shape.Rect(2, 5)))
+    print(area(Shape.Empty))
+}

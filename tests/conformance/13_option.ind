@@ -1,0 +1,15 @@
+fn safe_div(a: Int, b: Int): Option<Int> {
+    if b == 0 { None } else { Some(a / b) }
+}
+
+fn show(o: Option<Int>) {
+    match o {
+        Some(v) => print("got {v}"),
+        None => print("nothing"),
+    }
+}
+
+fn main() {
+    show(safe_div(10, 2))
+    show(safe_div(1, 0))
+}

@@ -1,0 +1,6 @@
+fn main() {
+    let name = "IND-RA"
+    let n = 2
+    print("hello {name}, {n} + {n} = {n + n}")
+    print("braces: {{ok}}")
+}

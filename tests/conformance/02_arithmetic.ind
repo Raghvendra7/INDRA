@@ -1,0 +1,11 @@
+fn main() {
+    let a = 7
+    let b = 3
+    print(a + b)
+    print(a - b)
+    print(a * b)
+    print(a / b)
+    print(a % b)
+    print(-7 / 2)
+    print(-7 % 3)
+}

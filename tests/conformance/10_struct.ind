@@ -1,0 +1,9 @@
+struct Point { x: Int, y: Int }
+
+fn manhattan(p: Point): Int { p.x + p.y }
+
+fn main() {
+    let p = Point { x: 3, y: 4 }
+    print(p.x)
+    print(manhattan(p))
+}

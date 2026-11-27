@@ -1,0 +1,18 @@
+{
+  "code": "E0002",
+  "severity": "error",
+  "message": "type mismatch: expected `Int`, found `String`",
+  "span": {
+    "file": "E0002_type_mismatch.ind",
+    "start": [
+      2,
+      18
+    ],
+    "end": [
+      2,
+      25
+    ]
+  },
+  "causes": [],
+  "fixes": []
+}

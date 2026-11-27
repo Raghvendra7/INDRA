@@ -1,0 +1,11 @@
+fn main() {
+    let mut xs = [10, 20, 30]
+    xs.push(40)
+    print(xs.len())
+    print(xs[1])
+    let mut total = 0
+    for x of xs {
+        total = total + x
+    }
+    print(total)
+}
