@@ -2,7 +2,7 @@
 
 use std::env;
 use std::fs;
-use std::process;
+use std::process::{self, Command};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -35,8 +35,28 @@ fn main() {
             };
             cmd_check(path, json);
         }
-        "build" | "fmt" => {
-            eprintln!("indra: subcommand `{}` not implemented yet", args[0]);
+        "build" => {
+            let mut out_path: Option<String> = None;
+            let mut path: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "-o" {
+                    i += 1;
+                    out_path = args.get(i).cloned();
+                } else {
+                    path = Some(args[i].clone());
+                }
+                i += 1;
+            }
+            let Some(path) = path else {
+                eprintln!("usage: indra build <file.ind> [-o <output>]");
+                process::exit(2);
+            };
+            let exe = out_path.unwrap_or_else(|| "a.out".to_string());
+            cmd_build(&path, &exe);
+        }
+        "fmt" => {
+            eprintln!("indra: subcommand `fmt` not implemented yet");
             process::exit(2);
         }
         other => {
@@ -92,6 +112,52 @@ fn cmd_check(path: &str, json: bool) {
         }
     }
     process::exit(1);
+}
+
+fn cmd_build(path: &str, exe: &str) {
+    let src = read_source(path);
+    let program = parse_source(path, &src);
+    let diags = ind_types::check(&program);
+    if !diags.is_empty() {
+        for d in &diags {
+            eprintln!(
+                "{path}:{}:{}: error[{}]: {}",
+                d.span.start.line, d.span.start.col, d.code, d.message
+            );
+        }
+        process::exit(1);
+    }
+    let c_src = match ind_cg_c::emit_c(&program) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+    };
+    let c_path = env::temp_dir().join(format!("indra_build_{}.c", process::id()));
+    if let Err(e) = fs::write(&c_path, c_src) {
+        eprintln!("indra: failed to write temp C file: {e}");
+        process::exit(1);
+    }
+    let output = Command::new("clang")
+        .arg("-std=c11")
+        .arg("-O1")
+        .arg(&c_path)
+        .arg("-o")
+        .arg(exe)
+        .output();
+    let _ = fs::remove_file(&c_path);
+    match output {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            eprintln!("clang failed:\n{}", String::from_utf8_lossy(&o.stderr));
+            process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("indra: failed to invoke clang: {e}");
+            process::exit(1);
+        }
+    }
 }
 
 fn read_source(path: &str) -> String {
