@@ -1,7 +1,9 @@
 //! Tree-walking interpreter for IND-RA Core 0.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::rc::Rc;
 
 use ind_syntax::ast::*;
 
@@ -11,6 +13,16 @@ pub enum Value {
     Float(f64),
     Bool(bool),
     String(String),
+    Struct {
+        name: String,
+        fields: HashMap<String, Value>,
+    },
+    Variant {
+        enum_name: String,
+        variant: String,
+        payload: Vec<Value>,
+    },
+    List(Rc<RefCell<Vec<Value>>>),
     Unit,
 }
 
@@ -21,6 +33,11 @@ impl fmt::Display for Value {
             Value::Float(x) => write!(f, "{x}"),
             Value::Bool(b) => write!(f, "{b}"),
             Value::String(s) => write!(f, "{s}"),
+            Value::Struct { name, .. } => write!(f, "<struct {name}>"),
+            Value::Variant {
+                enum_name, variant, ..
+            } => write!(f, "{enum_name}.{variant}"),
+            Value::List(items) => write!(f, "<list len={}>", items.borrow().len()),
             Value::Unit => write!(f, "()"),
         }
     }
@@ -112,14 +129,33 @@ impl Env {
 }
 
 pub fn run(program: &Program) -> Result<(), RuntimeError> {
-    let mut interp = Interpreter {
-        functions: HashMap::new(),
-    };
+    let mut functions = HashMap::new();
+    let mut enums = HashMap::new();
+    let mut unit_variants = HashSet::new();
+    unit_variants.insert("None".to_string());
+
     for item in &program.items {
-        if let Item::Fn(f) = item {
-            interp.functions.insert(f.name.clone(), f.clone());
+        match item {
+            Item::Fn(f) => {
+                functions.insert(f.name.clone(), f.clone());
+            }
+            Item::Enum(e) => {
+                for v in &e.variants {
+                    if v.payload.is_empty() {
+                        unit_variants.insert(v.name.clone());
+                    }
+                }
+                enums.insert(e.name.clone(), e.clone());
+            }
+            Item::Struct(_) => {}
         }
     }
+
+    let interp = Interpreter {
+        functions,
+        enums,
+        unit_variants,
+    };
     let main_fn = interp
         .functions
         .get("main")
@@ -132,6 +168,8 @@ pub fn run(program: &Program) -> Result<(), RuntimeError> {
 
 struct Interpreter {
     functions: HashMap<String, FnDef>,
+    enums: HashMap<String, EnumDef>,
+    unit_variants: HashSet<String>,
 }
 
 impl Interpreter {
@@ -258,23 +296,36 @@ impl Interpreter {
             Stmt::For {
                 var, iter, body, ..
             } => {
-                let ForIter::Range { start, end } = iter else {
-                    return Err(RuntimeError::err("iterable `for` not implemented yet"));
+                let items: Vec<Value> = match iter {
+                    ForIter::Range { start, end } => {
+                        let (sv, sflow) = self.eval_expr(start, env)?;
+                        if !matches!(sflow, Flow::None) {
+                            return Ok(sflow);
+                        }
+                        let (ev, eflow) = self.eval_expr(end, env)?;
+                        if !matches!(eflow, Flow::None) {
+                            return Ok(eflow);
+                        }
+                        let (Value::Int(s), Value::Int(e)) = (sv, ev) else {
+                            return Err(RuntimeError::err("range bounds must be Int"));
+                        };
+                        (s..e).map(Value::Int).collect()
+                    }
+                    ForIter::Expr(expr) => {
+                        let (v, flow) = self.eval_expr(expr, env)?;
+                        if !matches!(flow, Flow::None) {
+                            return Ok(flow);
+                        }
+                        let Value::List(list) = v else {
+                            return Err(RuntimeError::err("`for..of` requires a List"));
+                        };
+                        let items = list.borrow().clone();
+                        items
+                    }
                 };
-                let (sv, sflow) = self.eval_expr(start, env)?;
-                if !matches!(sflow, Flow::None) {
-                    return Ok(sflow);
-                }
-                let (ev, eflow) = self.eval_expr(end, env)?;
-                if !matches!(eflow, Flow::None) {
-                    return Ok(eflow);
-                }
-                let (Value::Int(s), Value::Int(e)) = (sv, ev) else {
-                    return Err(RuntimeError::err("range bounds must be Int"));
-                };
-                for i in s..e {
+                for item in items {
                     env.push_scope();
-                    env.define(var.clone(), Value::Int(i), false);
+                    env.define(var.clone(), item, false);
                     let (_, bflow) = self.eval_block(body, env)?;
                     env.pop_scope();
                     match bflow {
@@ -314,11 +365,125 @@ impl Interpreter {
                 Ok((Value::String(out), Flow::None))
             }
             Expr::Ident(name, _) => {
-                let v = env
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| RuntimeError::err(format!("unknown name `{name}`")))?;
-                Ok((v, Flow::None))
+                if let Some(v) = env.get(name) {
+                    return Ok((v.clone(), Flow::None));
+                }
+                if name == "None" {
+                    return Ok((
+                        Value::Variant {
+                            enum_name: "Option".to_string(),
+                            variant: "None".to_string(),
+                            payload: Vec::new(),
+                        },
+                        Flow::None,
+                    ));
+                }
+                Err(RuntimeError::err(format!("unknown name `{name}`")))
+            }
+            Expr::List(items, _) => {
+                let mut vals = Vec::with_capacity(items.len());
+                for item in items {
+                    let (v, flow) = self.eval_expr(item, env)?;
+                    if !matches!(flow, Flow::None) {
+                        return Ok((Value::Unit, flow));
+                    }
+                    vals.push(v);
+                }
+                Ok((Value::List(Rc::new(RefCell::new(vals))), Flow::None))
+            }
+            Expr::StructLit { name, fields, .. } => {
+                let mut map = HashMap::with_capacity(fields.len());
+                for (fname, fexpr) in fields {
+                    let (v, flow) = self.eval_expr(fexpr, env)?;
+                    if !matches!(flow, Flow::None) {
+                        return Ok((Value::Unit, flow));
+                    }
+                    map.insert(fname.clone(), v);
+                }
+                Ok((
+                    Value::Struct {
+                        name: name.clone(),
+                        fields: map,
+                    },
+                    Flow::None,
+                ))
+            }
+            Expr::Field { base, name, .. } => {
+                if let Expr::Ident(enum_name, _) = base.as_ref() {
+                    if self.enums.contains_key(enum_name) {
+                        return Ok((
+                            Value::Variant {
+                                enum_name: enum_name.clone(),
+                                variant: name.clone(),
+                                payload: Vec::new(),
+                            },
+                            Flow::None,
+                        ));
+                    }
+                }
+                let (bval, flow) = self.eval_expr(base, env)?;
+                if !matches!(flow, Flow::None) {
+                    return Ok((Value::Unit, flow));
+                }
+                match bval {
+                    Value::Struct { fields, .. } => {
+                        let v = fields
+                            .get(name)
+                            .cloned()
+                            .ok_or_else(|| RuntimeError::err(format!("unknown field `{name}`")))?;
+                        Ok((v, Flow::None))
+                    }
+                    _ => Err(RuntimeError::err("field access on non-struct")),
+                }
+            }
+            Expr::Index { base, index, .. } => {
+                let (bval, bflow) = self.eval_expr(base, env)?;
+                if !matches!(bflow, Flow::None) {
+                    return Ok((Value::Unit, bflow));
+                }
+                let (ival, iflow) = self.eval_expr(index, env)?;
+                if !matches!(iflow, Flow::None) {
+                    return Ok((Value::Unit, iflow));
+                }
+                match (bval, ival) {
+                    (Value::List(list), Value::Int(idx)) => {
+                        let borrowed = list.borrow();
+                        if idx < 0 || (idx as usize) >= borrowed.len() {
+                            return Err(RuntimeError::panic(format!(
+                                "index out of bounds: index {idx}, len {}",
+                                borrowed.len()
+                            )));
+                        }
+                        Ok((borrowed[idx as usize].clone(), Flow::None))
+                    }
+                    _ => Err(RuntimeError::err("invalid index operation")),
+                }
+            }
+            Expr::Try { expr, .. } => {
+                let (val, flow) = self.eval_expr(expr, env)?;
+                if !matches!(flow, Flow::None) {
+                    return Ok((Value::Unit, flow));
+                }
+                match val {
+                    Value::Variant {
+                        variant, payload, ..
+                    } if variant == "Ok" && payload.len() == 1 => {
+                        Ok((payload[0].clone(), Flow::None))
+                    }
+                    Value::Variant {
+                        enum_name,
+                        variant,
+                        payload,
+                    } if variant == "Err" => Ok((
+                        Value::Unit,
+                        Flow::Return(Value::Variant {
+                            enum_name,
+                            variant,
+                            payload,
+                        }),
+                    )),
+                    _ => Err(RuntimeError::err("`?` requires a Result value")),
+                }
             }
             Expr::Unary { op, expr, .. } => {
                 let (v, flow) = self.eval_expr(expr, env)?;
@@ -394,25 +559,80 @@ impl Interpreter {
                     }
                     arg_vals.push(v);
                 }
-                if let Expr::Ident(name, _) = callee.as_ref() {
-                    if name == "print" {
-                        if arg_vals.len() != 1 {
-                            return Err(RuntimeError::err("`print` expects 1 argument"));
+                match callee.as_ref() {
+                    Expr::Ident(name, _) => match name.as_str() {
+                        "print" => {
+                            if arg_vals.len() != 1 {
+                                return Err(RuntimeError::err("`print` expects 1 argument"));
+                            }
+                            println!("{}", arg_vals[0]);
+                            Ok((Value::Unit, Flow::None))
                         }
-                        println!("{}", arg_vals[0]);
-                        return Ok((Value::Unit, Flow::None));
+                        "panic" => {
+                            let msg = arg_vals.first().map(|v| v.to_string()).unwrap_or_default();
+                            Err(RuntimeError::panic(msg))
+                        }
+                        "Some" => Ok((
+                            Value::Variant {
+                                enum_name: "Option".to_string(),
+                                variant: "Some".to_string(),
+                                payload: arg_vals,
+                            },
+                            Flow::None,
+                        )),
+                        "Ok" | "Err" => Ok((
+                            Value::Variant {
+                                enum_name: "Result".to_string(),
+                                variant: name.clone(),
+                                payload: arg_vals,
+                            },
+                            Flow::None,
+                        )),
+                        _ => {
+                            if let Some(func) = self.functions.get(name).cloned() {
+                                let val = self.call_fn(&func, arg_vals, env)?;
+                                Ok((val, Flow::None))
+                            } else {
+                                Err(RuntimeError::err(format!("unknown function `{name}`")))
+                            }
+                        }
+                    },
+                    Expr::Field { base, name, .. } => {
+                        if let Expr::Ident(enum_name, _) = base.as_ref() {
+                            if self.enums.contains_key(enum_name) {
+                                return Ok((
+                                    Value::Variant {
+                                        enum_name: enum_name.clone(),
+                                        variant: name.clone(),
+                                        payload: arg_vals,
+                                    },
+                                    Flow::None,
+                                ));
+                            }
+                        }
+                        let (bval, flow) = self.eval_expr(base, env)?;
+                        if !matches!(flow, Flow::None) {
+                            return Ok((Value::Unit, flow));
+                        }
+                        match (bval, name.as_str()) {
+                            (Value::List(list), "len") => {
+                                Ok((Value::Int(list.borrow().len() as i64), Flow::None))
+                            }
+                            (Value::List(list), "push") => {
+                                let item = arg_vals.into_iter().next().ok_or_else(|| {
+                                    RuntimeError::err("`push` expects 1 argument")
+                                })?;
+                                list.borrow_mut().push(item);
+                                Ok((Value::Unit, Flow::None))
+                            }
+                            (Value::String(s), "len") => {
+                                Ok((Value::Int(s.len() as i64), Flow::None))
+                            }
+                            _ => Err(RuntimeError::err(format!("unknown method `{name}`"))),
+                        }
                     }
-                    if name == "panic" {
-                        let msg = arg_vals.first().map(|v| v.to_string()).unwrap_or_default();
-                        return Err(RuntimeError::panic(msg));
-                    }
-                    if let Some(func) = self.functions.get(name).cloned() {
-                        let val = self.call_fn(&func, arg_vals, env)?;
-                        return Ok((val, Flow::None));
-                    }
-                    return Err(RuntimeError::err(format!("unknown function `{name}`")));
+                    _ => Err(RuntimeError::err("unsupported call target")),
                 }
-                Err(RuntimeError::err("unsupported call target"))
             }
             Expr::Block(b) => self.eval_block(b, env),
             Expr::If {
@@ -436,7 +656,72 @@ impl Interpreter {
                     Ok((Value::Unit, Flow::None))
                 }
             }
-            _ => Err(RuntimeError::err("expression kind not implemented yet")),
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                let (sval, sflow) = self.eval_expr(scrutinee, env)?;
+                if !matches!(sflow, Flow::None) {
+                    return Ok((Value::Unit, sflow));
+                }
+                for arm in arms {
+                    let mut bindings = Vec::new();
+                    if self.match_pattern(&arm.pattern, &sval, &mut bindings) {
+                        env.push_scope();
+                        for (bname, bval) in bindings {
+                            env.define(bname, bval, false);
+                        }
+                        let res = self.eval_expr(&arm.body, env);
+                        env.pop_scope();
+                        return res;
+                    }
+                }
+                Err(RuntimeError::panic("non-exhaustive match at runtime"))
+            }
+        }
+    }
+
+    fn match_pattern(
+        &self,
+        pat: &Pattern,
+        val: &Value,
+        bindings: &mut Vec<(String, Value)>,
+    ) -> bool {
+        match pat {
+            Pattern::Wildcard(_) => true,
+            Pattern::Int(n, _) => matches!(val, Value::Int(v) if v == n),
+            Pattern::Bool(b, _) => matches!(val, Value::Bool(v) if v == b),
+            Pattern::String(s, _) => matches!(val, Value::String(v) if v == s),
+            Pattern::Ident(name, _) => {
+                if self.unit_variants.contains(name) {
+                    matches!(
+                        val,
+                        Value::Variant {
+                            variant,
+                            payload,
+                            ..
+                        } if variant == name && payload.is_empty()
+                    )
+                } else {
+                    bindings.push((name.clone(), val.clone()));
+                    true
+                }
+            }
+            Pattern::Variant { name, args, .. } => {
+                if let Value::Variant {
+                    variant, payload, ..
+                } = val
+                {
+                    if variant == name && payload.len() == args.len() {
+                        for (sub_pat, sub_val) in args.iter().zip(payload.iter()) {
+                            if !self.match_pattern(sub_pat, sub_val, bindings) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
         }
     }
 }
