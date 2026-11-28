@@ -9,3 +9,4 @@ path = "src/main.rs"
 
 [dependencies]
 ind-syntax = { path = "../ind-syntax" }
+ind-interp = { path = "../ind-interp" }
