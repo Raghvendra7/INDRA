@@ -670,6 +670,7 @@ impl Parser {
             self.skip_newlines();
             let body = self.parse_expr(true)?;
             let arm_span = pattern_span(&pattern).merge(body.span());
+            let is_block = matches!(body, Expr::Block(_));
             arms.push(MatchArm {
                 pattern,
                 body,
@@ -679,7 +680,7 @@ impl Parser {
             if *self.peek_kind() == TokenKind::Comma {
                 self.advance();
                 self.skip_newlines();
-            } else {
+            } else if !is_block {
                 break;
             }
         }

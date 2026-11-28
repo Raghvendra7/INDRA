@@ -1,0 +1,40 @@
+// Example CLI tool in IND-RA: filters lines from a file (or stdin) by substring.
+// Usage:
+//   indra run examples/log_filter.ind <pattern> [file]
+//   cat app.log | indra run examples/log_filter.ind ERROR
+
+fn filter_text(text: String, pattern: String): Int {
+    let mut matched = 0
+    for line of text.lines() {
+        if line.contains(pattern) {
+            print(line)
+            matched = matched + 1
+        }
+    }
+    matched
+}
+
+fn run_cli(): Result<Int, String> {
+    let argv = args()
+    if argv.len() < 1 {
+        return Err("usage: log_filter <pattern> [file]")
+    }
+    let pattern = argv[0]
+    let content = if argv.len() >= 2 {
+        read_file(argv[1])?
+    } else {
+        read_stdin()?
+    }
+    let count = filter_text(content, pattern)
+    print("matched: {count}")
+    Ok(0)
+}
+
+fn main() {
+    match run_cli() {
+        Ok(_) => {}
+        Err(e) => {
+            print("error: {e}")
+        }
+    }
+}

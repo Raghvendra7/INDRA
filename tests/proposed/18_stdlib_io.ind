@@ -1,0 +1,13 @@
+fn main() {
+    let text = "INFO boot\nERROR disk full\nWARN retry\nERROR timeout\n"
+    for line of text.lines() {
+        if line.contains("ERROR") {
+            print(line)
+        }
+    }
+    let missing = read_file("nonexistent_file_xyz_123.txt")
+    match missing {
+        Ok(_) => print("unexpected"),
+        Err(_) => print("missing ok"),
+    }
+}

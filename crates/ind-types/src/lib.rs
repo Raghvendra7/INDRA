@@ -656,6 +656,32 @@ impl Checker {
             Expr::Ident(name, cspan) => match name.as_str() {
                 "print" => Type::Unit,
                 "panic" => Type::Unknown,
+                "args" => Type::List(Box::new(Type::String)),
+                "read_stdin" => Type::Result(Box::new(Type::String), Box::new(Type::String)),
+                "read_file" => {
+                    if let Some(arg_ty) = arg_tys.first() {
+                        if !types_compatible(&Type::String, arg_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `String`, found `{arg_ty}`"),
+                                args[0].span(),
+                            ));
+                        }
+                    }
+                    Type::Result(Box::new(Type::String), Box::new(Type::String))
+                }
+                "write_file" => {
+                    for (i, arg_ty) in arg_tys.iter().take(2).enumerate() {
+                        if !types_compatible(&Type::String, arg_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `String`, found `{arg_ty}`"),
+                                args[i].span(),
+                            ));
+                        }
+                    }
+                    Type::Result(Box::new(Type::Unit), Box::new(Type::String))
+                }
                 "Some" => {
                     let inner = arg_tys.into_iter().next().unwrap_or(Type::Unknown);
                     Type::Option(Box::new(inner))
@@ -700,6 +726,19 @@ impl Checker {
                 let bty = self.check_expr(base);
                 match (bty, name.as_str()) {
                     (Type::List(_), "len") | (Type::String, "len") => Type::Int,
+                    (Type::String, "lines") => Type::List(Box::new(Type::String)),
+                    (Type::String, "contains") => {
+                        if let Some(arg_ty) = arg_tys.first() {
+                            if !types_compatible(&Type::String, arg_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `String`, found `{arg_ty}`"),
+                                    args[0].span(),
+                                ));
+                            }
+                        }
+                        Type::Bool
+                    }
                     (Type::List(inner), "push") => {
                         if let Some(arg_ty) = arg_tys.first() {
                             if !types_compatible(&inner, arg_ty) {

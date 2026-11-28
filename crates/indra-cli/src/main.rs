@@ -14,10 +14,10 @@ fn main() {
     match args[0].as_str() {
         "run" => {
             let Some(path) = args.get(1) else {
-                eprintln!("usage: indra run <file.ind>");
+                eprintln!("usage: indra run <file.ind> [args...]");
                 process::exit(2);
             };
-            cmd_run(path);
+            cmd_run(path, &args[2..]);
         }
         "check" => {
             let mut json = false;
@@ -78,10 +78,10 @@ fn main() {
     }
 }
 
-fn cmd_run(path: &str) {
+fn cmd_run(path: &str, prog_args: &[String]) {
     let src = read_source(path);
     let program = parse_source(path, &src);
-    if let Err(e) = ind_interp::run(&program) {
+    if let Err(e) = ind_interp::run_with_args(&program, prog_args) {
         if e.is_panic {
             eprintln!("panic: {}", e.message);
             process::exit(101);

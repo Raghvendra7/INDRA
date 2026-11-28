@@ -129,6 +129,10 @@ impl Env {
 }
 
 pub fn run(program: &Program) -> Result<(), RuntimeError> {
+    run_with_args(program, &[])
+}
+
+pub fn run_with_args(program: &Program, args: &[String]) -> Result<(), RuntimeError> {
     let mut functions = HashMap::new();
     let mut enums = HashMap::new();
     let mut unit_variants = HashSet::new();
@@ -155,6 +159,7 @@ pub fn run(program: &Program) -> Result<(), RuntimeError> {
         functions,
         enums,
         unit_variants,
+        cli_args: args.to_vec(),
     };
     let main_fn = interp
         .functions
@@ -170,6 +175,7 @@ struct Interpreter {
     functions: HashMap<String, FnDef>,
     enums: HashMap<String, EnumDef>,
     unit_variants: HashSet<String>,
+    cli_args: Vec<String>,
 }
 
 impl Interpreter {
@@ -572,6 +578,67 @@ impl Interpreter {
                             let msg = arg_vals.first().map(|v| v.to_string()).unwrap_or_default();
                             Err(RuntimeError::panic(msg))
                         }
+                        "args" => {
+                            let items = self.cli_args.iter().cloned().map(Value::String).collect();
+                            Ok((Value::List(Rc::new(RefCell::new(items))), Flow::None))
+                        }
+                        "read_stdin" => {
+                            use std::io::Read;
+                            let mut buf = String::new();
+                            let res = match std::io::stdin().read_to_string(&mut buf) {
+                                Ok(_) => Value::Variant {
+                                    enum_name: "Result".to_string(),
+                                    variant: "Ok".to_string(),
+                                    payload: vec![Value::String(buf)],
+                                },
+                                Err(e) => Value::Variant {
+                                    enum_name: "Result".to_string(),
+                                    variant: "Err".to_string(),
+                                    payload: vec![Value::String(e.to_string())],
+                                },
+                            };
+                            Ok((res, Flow::None))
+                        }
+                        "read_file" => {
+                            let Some(Value::String(path)) = arg_vals.first() else {
+                                return Err(RuntimeError::err("`read_file` expects String path"));
+                            };
+                            let res = match std::fs::read_to_string(path) {
+                                Ok(s) => Value::Variant {
+                                    enum_name: "Result".to_string(),
+                                    variant: "Ok".to_string(),
+                                    payload: vec![Value::String(s)],
+                                },
+                                Err(e) => Value::Variant {
+                                    enum_name: "Result".to_string(),
+                                    variant: "Err".to_string(),
+                                    payload: vec![Value::String(e.to_string())],
+                                },
+                            };
+                            Ok((res, Flow::None))
+                        }
+                        "write_file" => {
+                            let (Some(Value::String(path)), Some(Value::String(content))) =
+                                (arg_vals.first(), arg_vals.get(1))
+                            else {
+                                return Err(RuntimeError::err(
+                                    "`write_file` expects (String, String)",
+                                ));
+                            };
+                            let res = match std::fs::write(path, content) {
+                                Ok(()) => Value::Variant {
+                                    enum_name: "Result".to_string(),
+                                    variant: "Ok".to_string(),
+                                    payload: vec![Value::Unit],
+                                },
+                                Err(e) => Value::Variant {
+                                    enum_name: "Result".to_string(),
+                                    variant: "Err".to_string(),
+                                    payload: vec![Value::String(e.to_string())],
+                                },
+                            };
+                            Ok((res, Flow::None))
+                        }
                         "Some" => Ok((
                             Value::Variant {
                                 enum_name: "Option".to_string(),
@@ -627,6 +694,17 @@ impl Interpreter {
                             }
                             (Value::String(s), "len") => {
                                 Ok((Value::Int(s.len() as i64), Flow::None))
+                            }
+                            (Value::String(s), "lines") => {
+                                let lines =
+                                    s.lines().map(|l| Value::String(l.to_string())).collect();
+                                Ok((Value::List(Rc::new(RefCell::new(lines))), Flow::None))
+                            }
+                            (Value::String(s), "contains") => {
+                                let Some(Value::String(sub)) = arg_vals.first() else {
+                                    return Err(RuntimeError::err("`contains` expects String"));
+                                };
+                                Ok((Value::Bool(s.contains(sub.as_str())), Flow::None))
                             }
                             _ => Err(RuntimeError::err(format!("unknown method `{name}`"))),
                         }
