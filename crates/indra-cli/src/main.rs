@@ -56,8 +56,20 @@ fn main() {
             cmd_build(&path, &exe);
         }
         "fmt" => {
-            eprintln!("indra: subcommand `fmt` not implemented yet");
-            process::exit(2);
+            let mut check_only = false;
+            let mut path: Option<&str> = None;
+            for arg in &args[1..] {
+                if arg == "--check" {
+                    check_only = true;
+                } else {
+                    path = Some(arg);
+                }
+            }
+            let Some(path) = path else {
+                eprintln!("usage: indra fmt [--check] <file.ind>");
+                process::exit(2);
+            };
+            cmd_fmt(path, check_only);
         }
         other => {
             eprintln!("indra: unknown subcommand `{other}`");
@@ -155,6 +167,25 @@ fn cmd_build(path: &str, exe: &str) {
         }
         Err(e) => {
             eprintln!("indra: failed to invoke clang: {e}");
+            process::exit(1);
+        }
+    }
+}
+
+fn cmd_fmt(path: &str, check_only: bool) {
+    let src = read_source(path);
+    let program = parse_source(path, &src);
+    let formatted = ind_syntax::format_program(&program);
+    if check_only {
+        if formatted != src {
+            eprintln!("{path}: not formatted");
+            process::exit(1);
+        }
+        return;
+    }
+    if formatted != src {
+        if let Err(e) = fs::write(path, formatted) {
+            eprintln!("indra: failed to write `{path}`: {e}");
             process::exit(1);
         }
     }

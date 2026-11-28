@@ -831,3 +831,42 @@ fn types_compatible(a: &Type, b: &Type) -> bool {
         _ => a == b,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::check;
+    use ind_syntax::parse;
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn rejects_question_mark_in_non_result_fn() {
+        let src = "fn f(): Result<Int, String> { Ok(1) }\nfn main() { let x = f()? }\n";
+        let prog = parse(src).expect("parse");
+        let diags = check(&prog);
+        assert!(
+            diags.iter().any(|d| d.code == "E0005"),
+            "expected E0005, got {diags:?}"
+        );
+    }
+
+    #[test]
+    fn all_conformance_programs_typecheck_cleanly() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance");
+        for entry in fs::read_dir(&dir).expect("read conformance dir") {
+            let path = entry.expect("entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("ind") {
+                continue;
+            }
+            let src = fs::read_to_string(&path).expect("read .ind");
+            let prog = parse(&src).expect("parse");
+            let diags = check(&prog);
+            assert!(
+                diags.is_empty(),
+                "unexpected diagnostics in {}: {:?}",
+                path.display(),
+                diags
+            );
+        }
+    }
+}
