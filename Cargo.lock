@@ -14,9 +14,17 @@ name = "ind-syntax"
 version = "0.0.1"
 
 [[package]]
+name = "ind-types"
+version = "0.0.1"
+dependencies = [
+ "ind-syntax",
+]
+
+[[package]]
 name = "indra-cli"
 version = "0.0.1"
 dependencies = [
  "ind-interp",
  "ind-syntax",
+ "ind-types",
 ]

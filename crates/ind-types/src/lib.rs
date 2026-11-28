@@ -1,0 +1,833 @@
+//! Name resolution, type checking, and exhaustiveness checking for IND-RA Core 0.
+
+pub mod diag;
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use ind_syntax::ast::*;
+use ind_syntax::Span;
+
+pub use diag::Diagnostic;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Type {
+    Int,
+    Float,
+    Bool,
+    String,
+    Unit,
+    List(Box<Type>),
+    Option(Box<Type>),
+    Result(Box<Type>, Box<Type>),
+    Struct(String),
+    Enum(String),
+    Unknown,
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Type::Int => write!(f, "Int"),
+            Type::Float => write!(f, "Float"),
+            Type::Bool => write!(f, "Bool"),
+            Type::String => write!(f, "String"),
+            Type::Unit => write!(f, "()"),
+            Type::List(t) => write!(f, "List<{t}>"),
+            Type::Option(t) => write!(f, "Option<{t}>"),
+            Type::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
+            Type::Struct(n) | Type::Enum(n) => write!(f, "{n}"),
+            Type::Unknown => write!(f, "_"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FnSig {
+    params: Vec<Type>,
+    ret: Type,
+}
+
+pub fn check(program: &Program) -> Vec<Diagnostic> {
+    let mut checker = Checker::new();
+    checker.collect_items(program);
+    checker.check_program(program);
+    checker.diags
+}
+
+struct Checker {
+    functions: HashMap<String, FnSig>,
+    structs: HashMap<String, HashMap<String, Type>>,
+    enums: HashMap<String, Vec<(String, Vec<Type>)>>,
+    scopes: Vec<HashMap<String, (Type, bool)>>,
+    current_ret: Type,
+    diags: Vec<Diagnostic>,
+}
+
+impl Checker {
+    fn new() -> Self {
+        Self {
+            functions: HashMap::new(),
+            structs: HashMap::new(),
+            enums: HashMap::new(),
+            scopes: vec![HashMap::new()],
+            current_ret: Type::Unit,
+            diags: Vec::new(),
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn define(&mut self, name: String, ty: Type, mutable: bool) {
+        if let Some(top) = self.scopes.last_mut() {
+            top.insert(name, (ty, mutable));
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<(Type, bool)> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(entry) = scope.get(name) {
+                return Some(entry.clone());
+            }
+        }
+        None
+    }
+
+    fn resolve_type(&mut self, te: &TypeExpr) -> Type {
+        match te {
+            TypeExpr::Unit(_) => Type::Unit,
+            TypeExpr::Named { name, args, span } => match name.as_str() {
+                "Int" => Type::Int,
+                "Float" => Type::Float,
+                "Bool" => Type::Bool,
+                "String" => Type::String,
+                "List" if args.len() == 1 => Type::List(Box::new(self.resolve_type(&args[0]))),
+                "Option" if args.len() == 1 => Type::Option(Box::new(self.resolve_type(&args[0]))),
+                "Result" if args.len() == 2 => Type::Result(
+                    Box::new(self.resolve_type(&args[0])),
+                    Box::new(self.resolve_type(&args[1])),
+                ),
+                _ if self.structs.contains_key(name) => Type::Struct(name.clone()),
+                _ if self.enums.contains_key(name) => Type::Enum(name.clone()),
+                _ => {
+                    self.diags.push(Diagnostic::error(
+                        "E0001",
+                        format!("cannot find type `{name}` in this scope"),
+                        *span,
+                    ));
+                    Type::Unknown
+                }
+            },
+        }
+    }
+
+    fn collect_items(&mut self, program: &Program) {
+        for item in &program.items {
+            match item {
+                Item::Struct(s) => {
+                    self.structs.insert(s.name.clone(), HashMap::new());
+                }
+                Item::Enum(e) => {
+                    self.enums.insert(e.name.clone(), Vec::new());
+                }
+                Item::Fn(_) => {}
+            }
+        }
+        for item in &program.items {
+            match item {
+                Item::Struct(s) => {
+                    let mut fields = HashMap::new();
+                    for f in &s.fields {
+                        fields.insert(f.name.clone(), self.resolve_type(&f.ty));
+                    }
+                    self.structs.insert(s.name.clone(), fields);
+                }
+                Item::Enum(e) => {
+                    let mut variants = Vec::new();
+                    for v in &e.variants {
+                        let payload = v.payload.iter().map(|t| self.resolve_type(t)).collect();
+                        variants.push((v.name.clone(), payload));
+                    }
+                    self.enums.insert(e.name.clone(), variants);
+                }
+                Item::Fn(f) => {
+                    let params = f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
+                    let ret = f
+                        .ret_type
+                        .as_ref()
+                        .map(|t| self.resolve_type(t))
+                        .unwrap_or(Type::Unit);
+                    self.functions.insert(f.name.clone(), FnSig { params, ret });
+                }
+            }
+        }
+    }
+
+    fn check_program(&mut self, program: &Program) {
+        for item in &program.items {
+            if let Item::Fn(f) = item {
+                self.check_fn(f);
+            }
+        }
+    }
+
+    fn check_fn(&mut self, f: &FnDef) {
+        let sig = self.functions.get(&f.name).cloned().unwrap_or(FnSig {
+            params: Vec::new(),
+            ret: Type::Unit,
+        });
+        self.current_ret = sig.ret.clone();
+        self.push_scope();
+        for (p, ty) in f.params.iter().zip(sig.params.iter()) {
+            self.define(p.name.clone(), ty.clone(), false);
+        }
+        let body_ty = self.check_block(&f.body);
+        if sig.ret != Type::Unit && !types_compatible(&sig.ret, &body_ty) {
+            self.diags.push(Diagnostic::error(
+                "E0002",
+                format!("type mismatch: expected `{}`, found `{body_ty}`", sig.ret),
+                f.body.span,
+            ));
+        }
+        self.pop_scope();
+    }
+
+    fn check_block(&mut self, block: &Block) -> Type {
+        self.push_scope();
+        for stmt in &block.stmts {
+            self.check_stmt(stmt);
+        }
+        let ty = if let Some(tail) = &block.tail {
+            self.check_expr(tail)
+        } else {
+            Type::Unit
+        };
+        self.pop_scope();
+        ty
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Let {
+                mutable,
+                name,
+                ty,
+                value,
+                ..
+            } => {
+                let val_ty = self.check_expr(value);
+                let final_ty = if let Some(ann) = ty {
+                    let ann_ty = self.resolve_type(ann);
+                    if !types_compatible(&ann_ty, &val_ty) {
+                        self.diags.push(Diagnostic::error(
+                            "E0002",
+                            format!("type mismatch: expected `{ann_ty}`, found `{val_ty}`"),
+                            value.span(),
+                        ));
+                    }
+                    ann_ty
+                } else {
+                    val_ty
+                };
+                self.define(name.clone(), final_ty, *mutable);
+            }
+            Stmt::Assign {
+                name,
+                name_span,
+                value,
+                ..
+            } => {
+                let val_ty = self.check_expr(value);
+                match self.lookup(name) {
+                    Some((var_ty, mutable)) => {
+                        if !mutable {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("cannot assign to immutable variable `{name}`"),
+                                *name_span,
+                            ));
+                        } else if !types_compatible(&var_ty, &val_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `{var_ty}`, found `{val_ty}`"),
+                                value.span(),
+                            ));
+                        }
+                    }
+                    None => {
+                        self.diags.push(Diagnostic::error(
+                            "E0001",
+                            format!("cannot find name `{name}` in this scope"),
+                            *name_span,
+                        ));
+                    }
+                }
+            }
+            Stmt::Return { value, span } => {
+                let ret_ty = value
+                    .as_ref()
+                    .map(|e| self.check_expr(e))
+                    .unwrap_or(Type::Unit);
+                if !types_compatible(&self.current_ret, &ret_ty) {
+                    let err_span = value.as_ref().map(|e| e.span()).unwrap_or(*span);
+                    self.diags.push(Diagnostic::error(
+                        "E0002",
+                        format!(
+                            "type mismatch: expected `{}`, found `{ret_ty}`",
+                            self.current_ret
+                        ),
+                        err_span,
+                    ));
+                }
+            }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::While { cond, body, .. } => {
+                let cty = self.check_expr(cond);
+                if !types_compatible(&Type::Bool, &cty) {
+                    self.diags.push(Diagnostic::error(
+                        "E0002",
+                        format!("type mismatch: expected `Bool`, found `{cty}`"),
+                        cond.span(),
+                    ));
+                }
+                self.check_block(body);
+            }
+            Stmt::Loop { body, .. } => {
+                self.check_block(body);
+            }
+            Stmt::For {
+                var, iter, body, ..
+            } => {
+                let elem_ty = match iter {
+                    ForIter::Range { start, end } => {
+                        let st = self.check_expr(start);
+                        let et = self.check_expr(end);
+                        if !types_compatible(&Type::Int, &st) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `Int`, found `{st}`"),
+                                start.span(),
+                            ));
+                        }
+                        if !types_compatible(&Type::Int, &et) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `Int`, found `{et}`"),
+                                end.span(),
+                            ));
+                        }
+                        Type::Int
+                    }
+                    ForIter::Expr(expr) => {
+                        let it = self.check_expr(expr);
+                        match it {
+                            Type::List(inner) => *inner,
+                            Type::Unknown => Type::Unknown,
+                            other => {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `List<_>`, found `{other}`"),
+                                    expr.span(),
+                                ));
+                                Type::Unknown
+                            }
+                        }
+                    }
+                };
+                self.push_scope();
+                self.define(var.clone(), elem_ty, false);
+                self.check_block(body);
+                self.pop_scope();
+            }
+            Stmt::Expr(e) => {
+                self.check_expr(e);
+            }
+        }
+    }
+
+    fn check_expr(&mut self, expr: &Expr) -> Type {
+        match expr {
+            Expr::Int(_, _) => Type::Int,
+            Expr::Float(_, _) => Type::Float,
+            Expr::Bool(_, _) => Type::Bool,
+            Expr::String(parts, _) => {
+                for p in parts {
+                    if let ExprStringPart::Expr(e) = p {
+                        let ty = self.check_expr(e);
+                        if !matches!(
+                            ty,
+                            Type::Int | Type::Float | Type::Bool | Type::String | Type::Unknown
+                        ) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type `{ty}` is not printable"),
+                                e.span(),
+                            ));
+                        }
+                    }
+                }
+                Type::String
+            }
+            Expr::Ident(name, span) => {
+                if let Some((ty, _)) = self.lookup(name) {
+                    return ty;
+                }
+                if name == "None" {
+                    return Type::Option(Box::new(Type::Unknown));
+                }
+                self.diags.push(Diagnostic::error(
+                    "E0001",
+                    format!("cannot find name `{name}` in this scope"),
+                    *span,
+                ));
+                Type::Unknown
+            }
+            Expr::List(items, _) => {
+                let mut elem_ty = Type::Unknown;
+                for item in items {
+                    let t = self.check_expr(item);
+                    if elem_ty == Type::Unknown {
+                        elem_ty = t;
+                    } else if !types_compatible(&elem_ty, &t) {
+                        self.diags.push(Diagnostic::error(
+                            "E0002",
+                            format!("type mismatch: expected `{elem_ty}`, found `{t}`"),
+                            item.span(),
+                        ));
+                    }
+                }
+                Type::List(Box::new(elem_ty))
+            }
+            Expr::StructLit { name, fields, span } => {
+                let Some(def_fields) = self.structs.get(name).cloned() else {
+                    self.diags.push(Diagnostic::error(
+                        "E0001",
+                        format!("cannot find struct `{name}` in this scope"),
+                        *span,
+                    ));
+                    return Type::Unknown;
+                };
+                for (fname, fexpr) in fields {
+                    let fty = self.check_expr(fexpr);
+                    if let Some(expected) = def_fields.get(fname) {
+                        if !types_compatible(expected, &fty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `{expected}`, found `{fty}`"),
+                                fexpr.span(),
+                            ));
+                        }
+                    } else {
+                        self.diags.push(Diagnostic::error(
+                            "E0001",
+                            format!("unknown field `{fname}` on struct `{name}`"),
+                            fexpr.span(),
+                        ));
+                    }
+                }
+                Type::Struct(name.clone())
+            }
+            Expr::Field { base, name, span } => {
+                if let Expr::Ident(enum_name, _) = base.as_ref() {
+                    if let Some(variants) = self.enums.get(enum_name) {
+                        if variants.iter().any(|(vn, _)| vn == name) {
+                            return Type::Enum(enum_name.clone());
+                        }
+                    }
+                }
+                let bty = self.check_expr(base);
+                match bty {
+                    Type::Struct(sname) => self
+                        .structs
+                        .get(&sname)
+                        .and_then(|fs| fs.get(name))
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            self.diags.push(Diagnostic::error(
+                                "E0001",
+                                format!("unknown field `{name}` on `{sname}`"),
+                                *span,
+                            ));
+                            Type::Unknown
+                        }),
+                    Type::Unknown => Type::Unknown,
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            "E0001",
+                            format!("no field `{name}` on type `{other}`"),
+                            *span,
+                        ));
+                        Type::Unknown
+                    }
+                }
+            }
+            Expr::Index { base, index, span } => {
+                let bty = self.check_expr(base);
+                let ity = self.check_expr(index);
+                if !types_compatible(&Type::Int, &ity) {
+                    self.diags.push(Diagnostic::error(
+                        "E0002",
+                        format!("type mismatch: expected `Int`, found `{ity}`"),
+                        index.span(),
+                    ));
+                }
+                match bty {
+                    Type::List(inner) => *inner,
+                    Type::Unknown => Type::Unknown,
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            "E0002",
+                            format!("cannot index into type `{other}`"),
+                            *span,
+                        ));
+                        Type::Unknown
+                    }
+                }
+            }
+            Expr::Try { expr, span } => {
+                let inner_ty = self.check_expr(expr);
+                let (ok_ty, err_ty) = match inner_ty {
+                    Type::Result(ok, err) => (*ok, *err),
+                    Type::Unknown => (Type::Unknown, Type::Unknown),
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            "E0005",
+                            format!("cannot apply `?` to `{other}` (expected `Result`)"),
+                            *span,
+                        ));
+                        return Type::Unknown;
+                    }
+                };
+                match &self.current_ret {
+                    Type::Result(_, fn_err) => {
+                        if !types_compatible(fn_err, &err_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0005",
+                                format!(
+                                    "`?` error type `{err_ty}` does not match return error type `{fn_err}`"
+                                ),
+                                *span,
+                            ));
+                        }
+                    }
+                    Type::Unknown => {}
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            "E0005",
+                            format!("cannot use `?` in function returning `{other}`"),
+                            *span,
+                        ));
+                    }
+                }
+                ok_ty
+            }
+            Expr::Unary { op, expr, .. } => {
+                let ty = self.check_expr(expr);
+                match op {
+                    UnaryOp::Neg => {
+                        if !matches!(ty, Type::Int | Type::Float | Type::Unknown) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("cannot negate `{ty}`"),
+                                expr.span(),
+                            ));
+                        }
+                        ty
+                    }
+                    UnaryOp::Not => {
+                        if !types_compatible(&Type::Bool, &ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `Bool`, found `{ty}`"),
+                                expr.span(),
+                            ));
+                        }
+                        Type::Bool
+                    }
+                }
+            }
+            Expr::Binary {
+                op, left, right, ..
+            } => {
+                let lt = self.check_expr(left);
+                let rt = self.check_expr(right);
+                if !types_compatible(&lt, &rt) {
+                    self.diags.push(Diagnostic::error(
+                        "E0002",
+                        format!("type mismatch: expected `{lt}`, found `{rt}`"),
+                        right.span(),
+                    ));
+                    return Type::Unknown;
+                }
+                match op {
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Rem => {
+                        if lt == Type::Unknown {
+                            rt
+                        } else {
+                            lt
+                        }
+                    }
+                    BinaryOp::Lt
+                    | BinaryOp::LtEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq
+                    | BinaryOp::Eq
+                    | BinaryOp::NotEq
+                    | BinaryOp::And
+                    | BinaryOp::Or => Type::Bool,
+                }
+            }
+            Expr::Call { callee, args, span } => self.check_call(callee, args, *span),
+            Expr::Block(b) => self.check_block(b),
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let cty = self.check_expr(cond);
+                if !types_compatible(&Type::Bool, &cty) {
+                    self.diags.push(Diagnostic::error(
+                        "E0002",
+                        format!("type mismatch: expected `Bool`, found `{cty}`"),
+                        cond.span(),
+                    ));
+                }
+                let tty = self.check_block(then_branch);
+                if let Some(eb) = else_branch {
+                    let ety = self.check_expr(eb);
+                    if !types_compatible(&tty, &ety) {
+                        self.diags.push(Diagnostic::error(
+                            "E0002",
+                            format!("type mismatch: expected `{tty}`, found `{ety}`"),
+                            eb.span(),
+                        ));
+                    }
+                    if tty == Type::Unknown {
+                        ety
+                    } else {
+                        tty
+                    }
+                } else {
+                    Type::Unit
+                }
+            }
+            Expr::Match {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                let sty = self.check_expr(scrutinee);
+                self.check_exhaustiveness(&sty, arms, *span);
+                let mut result_ty = Type::Unknown;
+                for arm in arms {
+                    self.push_scope();
+                    self.bind_pattern(&arm.pattern, &sty);
+                    let aty = self.check_expr(&arm.body);
+                    self.pop_scope();
+                    if result_ty == Type::Unknown {
+                        result_ty = aty;
+                    } else if !types_compatible(&result_ty, &aty) {
+                        self.diags.push(Diagnostic::error(
+                            "E0002",
+                            format!("type mismatch: expected `{result_ty}`, found `{aty}`"),
+                            arm.body.span(),
+                        ));
+                    }
+                }
+                result_ty
+            }
+        }
+    }
+
+    fn check_call(&mut self, callee: &Expr, args: &[Expr], span: Span) -> Type {
+        let arg_tys: Vec<Type> = args.iter().map(|a| self.check_expr(a)).collect();
+        match callee {
+            Expr::Ident(name, cspan) => match name.as_str() {
+                "print" => Type::Unit,
+                "panic" => Type::Unknown,
+                "Some" => {
+                    let inner = arg_tys.into_iter().next().unwrap_or(Type::Unknown);
+                    Type::Option(Box::new(inner))
+                }
+                "Ok" => {
+                    let ok = arg_tys.into_iter().next().unwrap_or(Type::Unknown);
+                    Type::Result(Box::new(ok), Box::new(Type::Unknown))
+                }
+                "Err" => {
+                    let err = arg_tys.into_iter().next().unwrap_or(Type::Unknown);
+                    Type::Result(Box::new(Type::Unknown), Box::new(err))
+                }
+                _ => {
+                    let Some(sig) = self.functions.get(name).cloned() else {
+                        self.diags.push(Diagnostic::error(
+                            "E0001",
+                            format!("cannot find name `{name}` in this scope"),
+                            *cspan,
+                        ));
+                        return Type::Unknown;
+                    };
+                    for (idx, (expected, actual)) in
+                        sig.params.iter().zip(arg_tys.iter()).enumerate()
+                    {
+                        if !types_compatible(expected, actual) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `{expected}`, found `{actual}`"),
+                                args[idx].span(),
+                            ));
+                        }
+                    }
+                    sig.ret
+                }
+            },
+            Expr::Field { base, name, .. } => {
+                if let Expr::Ident(enum_name, _) = base.as_ref() {
+                    if self.enums.contains_key(enum_name) {
+                        return Type::Enum(enum_name.clone());
+                    }
+                }
+                let bty = self.check_expr(base);
+                match (bty, name.as_str()) {
+                    (Type::List(_), "len") | (Type::String, "len") => Type::Int,
+                    (Type::List(inner), "push") => {
+                        if let Some(arg_ty) = arg_tys.first() {
+                            if !types_compatible(&inner, arg_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `{inner}`, found `{arg_ty}`"),
+                                    args[0].span(),
+                                ));
+                            }
+                        }
+                        Type::Unit
+                    }
+                    (Type::Unknown, _) => Type::Unknown,
+                    (other, _) => {
+                        self.diags.push(Diagnostic::error(
+                            "E0001",
+                            format!("unknown method `{name}` on `{other}`"),
+                            span,
+                        ));
+                        Type::Unknown
+                    }
+                }
+            }
+            _ => Type::Unknown,
+        }
+    }
+
+    fn bind_pattern(&mut self, pat: &Pattern, ty: &Type) {
+        match pat {
+            Pattern::Ident(name, _) => {
+                if !self.is_unit_variant(name, ty) {
+                    self.define(name.clone(), ty.clone(), false);
+                }
+            }
+            Pattern::Variant { name, args, .. } => {
+                let payload_tys = self.variant_payload_types(name, ty);
+                for (sub_pat, sub_ty) in args.iter().zip(payload_tys.iter()) {
+                    self.bind_pattern(sub_pat, sub_ty);
+                }
+            }
+            Pattern::Wildcard(_)
+            | Pattern::Int(_, _)
+            | Pattern::Bool(_, _)
+            | Pattern::String(_, _) => {}
+        }
+    }
+
+    fn is_unit_variant(&self, name: &str, ty: &Type) -> bool {
+        match ty {
+            Type::Option(_) => name == "None",
+            Type::Enum(ename) => self
+                .enums
+                .get(ename)
+                .is_some_and(|vs| vs.iter().any(|(vn, ps)| vn == name && ps.is_empty())),
+            _ => false,
+        }
+    }
+
+    fn variant_payload_types(&self, name: &str, ty: &Type) -> Vec<Type> {
+        match ty {
+            Type::Option(inner) if name == "Some" => vec![(**inner).clone()],
+            Type::Result(ok, _) if name == "Ok" => vec![(**ok).clone()],
+            Type::Result(_, err) if name == "Err" => vec![(**err).clone()],
+            Type::Enum(ename) => self
+                .enums
+                .get(ename)
+                .and_then(|vs| vs.iter().find(|(vn, _)| vn == name))
+                .map(|(_, ps)| ps.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn check_exhaustiveness(&mut self, ty: &Type, arms: &[MatchArm], match_span: Span) {
+        let mut has_wildcard = false;
+        let mut covered = HashSet::new();
+        for arm in arms {
+            match &arm.pattern {
+                Pattern::Wildcard(_) => has_wildcard = true,
+                Pattern::Ident(name, _) => {
+                    if self.is_unit_variant(name, ty) {
+                        covered.insert(name.clone());
+                    } else {
+                        has_wildcard = true;
+                    }
+                }
+                Pattern::Variant { name, .. } => {
+                    covered.insert(name.clone());
+                }
+                _ => {}
+            }
+        }
+        if has_wildcard {
+            return;
+        }
+        let expected: Vec<String> = match ty {
+            Type::Enum(ename) => self
+                .enums
+                .get(ename)
+                .map(|vs| vs.iter().map(|(vn, _)| vn.clone()).collect())
+                .unwrap_or_default(),
+            Type::Option(_) => vec!["Some".to_string(), "None".to_string()],
+            Type::Result(_, _) => vec!["Ok".to_string(), "Err".to_string()],
+            _ => return,
+        };
+        let missing: Vec<String> = expected
+            .into_iter()
+            .filter(|v| !covered.contains(v))
+            .collect();
+        if !missing.is_empty() {
+            let formatted: Vec<String> = missing.iter().map(|m| format!("`{m}`")).collect();
+            self.diags.push(Diagnostic::error(
+                "E0004",
+                format!("non-exhaustive match: missing {}", formatted.join(", ")),
+                match_span,
+            ));
+        }
+    }
+}
+
+fn types_compatible(a: &Type, b: &Type) -> bool {
+    match (a, b) {
+        (Type::Unknown, _) | (_, Type::Unknown) => true,
+        (Type::List(x), Type::List(y)) => types_compatible(x, y),
+        (Type::Option(x), Type::Option(y)) => types_compatible(x, y),
+        (Type::Result(ok1, err1), Type::Result(ok2, err2)) => {
+            types_compatible(ok1, ok2) && types_compatible(err1, err2)
+        }
+        _ => a == b,
+    }
+}
