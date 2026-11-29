@@ -1,0 +1,23 @@
+fn early_ret(flag: Bool): Int {
+    defer print("early defer")
+    if flag {
+        return 10
+    }
+    20
+}
+
+#[test]
+fn test_defer_order() {
+    let x = early_ret(true)
+    assert(x == 10)
+}
+
+fn main() {
+    defer print("first defer")
+    defer print("second defer")
+    {
+        defer print("inner defer")
+        print("inner body")
+    }
+    print(early_ret(true))
+}

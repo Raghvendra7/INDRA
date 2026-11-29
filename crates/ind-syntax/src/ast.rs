@@ -99,6 +99,7 @@ pub enum Stmt {
     },
     Break(Span),
     Continue(Span),
+    Defer(Expr),
     While {
         cond: Expr,
         body: Block,

@@ -287,6 +287,9 @@ impl Checker {
                 }
             }
             Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::Defer(e) => {
+                self.check_expr(e);
+            }
             Stmt::While { cond, body, .. } => {
                 let cty = self.check_expr(cond);
                 if !types_compatible(&Type::Bool, &cty) {

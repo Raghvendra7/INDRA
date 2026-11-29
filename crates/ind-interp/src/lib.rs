@@ -270,6 +270,7 @@ impl Interpreter {
             }
             Stmt::Break(_) => Ok(Flow::Break),
             Stmt::Continue(_) => Ok(Flow::Continue),
+            Stmt::Defer(_) => Ok(Flow::None),
             Stmt::While { cond, body, .. } => {
                 loop {
                     let (cv, flow) = self.eval_expr(cond, env)?;

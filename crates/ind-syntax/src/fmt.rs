@@ -150,6 +150,10 @@ fn format_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
         }
         Stmt::Break(_) => out.push_str("break"),
         Stmt::Continue(_) => out.push_str("continue"),
+        Stmt::Defer(e) => {
+            out.push_str("defer ");
+            format_expr(out, e, indent);
+        }
         Stmt::While { cond, body, .. } => {
             out.push_str("while ");
             format_expr(out, cond, indent);

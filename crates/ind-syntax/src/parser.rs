@@ -291,6 +291,11 @@ impl Parser {
             match self.peek_kind() {
                 TokenKind::Let => stmts.push(self.parse_let()?),
                 TokenKind::Return => stmts.push(self.parse_return()?),
+                TokenKind::Defer => {
+                    self.advance();
+                    let expr = self.parse_expr(true)?;
+                    stmts.push(Stmt::Defer(expr));
+                }
                 TokenKind::Break => {
                     let s = self.advance().span;
                     stmts.push(Stmt::Break(s));

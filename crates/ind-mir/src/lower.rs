@@ -121,6 +121,7 @@ impl ProgramLowerer {
             terminated: false,
             scopes: vec![HashMap::new()],
             rc_scopes: vec![Vec::new()],
+            defer_scopes: vec![Vec::new()],
             loop_stack: Vec::new(),
         };
 
@@ -175,6 +176,7 @@ struct FnLowerer<'a> {
     terminated: bool,
     scopes: Vec<HashMap<String, (LocalId, Type)>>,
     rc_scopes: Vec<Vec<LocalId>>,
+    defer_scopes: Vec<Vec<Expr>>,
     loop_stack: Vec<(BlockId, BlockId)>,
 }
 
@@ -216,15 +218,35 @@ impl<'a> FnLowerer<'a> {
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
         self.rc_scopes.push(Vec::new());
+        self.defer_scopes.push(Vec::new());
     }
 
-    fn pop_scope(&mut self) {
+    fn pop_scope(&mut self) -> Result<(), String> {
+        if let Some(defers) = self.defer_scopes.pop() {
+            for expr in defers.into_iter().rev() {
+                let _ = self.lower_expr(&expr, None)?;
+            }
+        }
         if let Some(rc_locals) = self.rc_scopes.pop() {
             for id in rc_locals.into_iter().rev() {
                 self.push_stmt(MirStmt::Release(id));
             }
         }
         self.scopes.pop();
+        Ok(())
+    }
+
+    fn emit_all_defers(&mut self) -> Result<(), String> {
+        let all: Vec<Expr> = self
+            .defer_scopes
+            .iter()
+            .rev()
+            .flat_map(|s| s.iter().rev().cloned())
+            .collect();
+        for expr in all {
+            let _ = self.lower_expr(&expr, None)?;
+        }
+        Ok(())
     }
 
     fn emit_release_all_scopes(&mut self, skip: Option<LocalId>) {
@@ -306,8 +328,9 @@ impl<'a> FnLowerer<'a> {
             (None, Type::Unit)
         };
         if !self.terminated {
-            self.pop_scope();
+            self.pop_scope()?;
         } else {
+            self.defer_scopes.pop();
             self.rc_scopes.pop();
             self.scopes.pop();
         }
@@ -362,11 +385,18 @@ impl<'a> FnLowerer<'a> {
                             self.push_stmt(MirStmt::Retain(*id));
                         }
                     }
+                    self.emit_all_defers()?;
                     self.emit_release_all_scopes(None);
                     self.terminate(Terminator::Return(Some(op)));
                 } else {
+                    self.emit_all_defers()?;
                     self.emit_release_all_scopes(None);
                     self.terminate(Terminator::Return(None));
+                }
+            }
+            Stmt::Defer(expr) => {
+                if let Some(top) = self.defer_scopes.last_mut() {
+                    top.push(expr.clone());
                 }
             }
             Stmt::Break(_) => {
@@ -463,9 +493,10 @@ impl<'a> FnLowerer<'a> {
                         let _ = self.lower_block(body, None)?;
                         self.loop_stack.pop();
                         if !self.terminated {
-                            self.pop_scope();
+                            self.pop_scope()?;
                             self.terminate(Terminator::Goto(step_bb));
                         } else {
+                            self.defer_scopes.pop();
                             self.rc_scopes.pop();
                             self.scopes.pop();
                         }
@@ -530,9 +561,10 @@ impl<'a> FnLowerer<'a> {
                         let _ = self.lower_block(body, None)?;
                         self.loop_stack.pop();
                         if !self.terminated {
-                            self.pop_scope();
+                            self.pop_scope()?;
                             self.terminate(Terminator::Goto(step_bb));
                         } else {
+                            self.defer_scopes.pop();
                             self.rc_scopes.pop();
                             self.scopes.pop();
                         }
@@ -1159,9 +1191,10 @@ impl<'a> FnLowerer<'a> {
                 if let Some(rid) = res_id {
                     self.push_stmt(MirStmt::Assign(rid, Rvalue::Use(body_op)));
                 }
-                self.pop_scope();
+                self.pop_scope()?;
                 self.terminate(Terminator::Goto(merge_bb));
             } else {
+                self.defer_scopes.pop();
                 self.rc_scopes.pop();
                 self.scopes.pop();
             }
