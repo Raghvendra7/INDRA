@@ -1,27 +1,28 @@
 # IND-RA (`indra`)
 
-A portable, high-performance systems and backend language designed for humans and AI agents.
-Status: **M0 foundations**. Nothing is implemented yet. This repository is the starter kit for building the
-language with AI agents. Read `docs/WORKFLOW.md` first, then `AGENTS.md`.
+A portable, statically typed systems and CLI language with a Rust-written compiler, MIR interpreter, and native C11 backend.
+Status: **Core 0 (Levels 0–7) + M3/M4 complete** (`21/21` conformance & diagnostics, `17/17` native C11, `14` proposed feature tests passing in both `run` and `build` modes).
 
-Full design: `IND-RA_Language_Specification.pdf` (Draft 0.2).
+## CLI Commands
+- `indra init <name>` — scaffold a new project (`indra.toml`, `src/main.ind`, `.gitignore`)
+- `indra run <file.ind> [args...]` — lower to MIR and execute in the MIR interpreter
+- `indra build <file.ind> -o <exe>` — compile to native binary via C11 (`clang -std=c11 -O1`) with refcounting & checked arithmetic
+- `indra check [--format=json] <file.ind>` — type-check and emit JSON diagnostics (`E0001`, `E0002`, `E0004`, `E0005`)
+- `indra test <file.ind>` — run `#[test]` functions with `assert(...)`
+- `indra fmt [--check] <file.ind>` — canonical source formatter
+- `indra doc <file.ind>` — generate Markdown docs from `///` and `//@` comments
+- `indra lsp` — JSON-RPC Language Server Protocol server (diagnostics, formatting, go-to-definition)
 
-## Layout
-- `AGENTS.md`          rules every AI agent must follow
-- `GLOSSARY.md`        canonical names of concepts
-- `spec/`              language spec (Core 0 first)
-- `decisions/`         architecture decision records (ADRs)
-- `tests/conformance/` program + expected stdout. READ-ONLY for implementer agents
-- `tests/diagnostics/` program + expected JSON diagnostic
-- `tests/proposed/`    tests proposed by agents, awaiting human review
-- `docs/LLM.md`        compact language guide for agents writing IND-RA code
-- `docs/TASKS.md`      first tasks and a part-time schedule
-- `tools/conformance.py` conformance runner
-- `crates/`            Rust workspace (stubs only, UNTESTED: no Rust toolchain was available when created)
+## Crates
+- `crates/ind-syntax` — lexer (with string interpolation & multi-line `"""..."""`), Pratt parser, AST, module loader (`import`), formatter
+- `crates/ind-types` — type checker, generics, traits/impls, match exhaustiveness, JSON diagnostics
+- `crates/ind-mir` — basic-block MIR lowering, monomorphization, `defer` & refcount insertion
+- `crates/ind-interp` — reference MIR interpreter
+- `crates/ind-cg-c` — C11 backend with refcounted `IndStr`/`IndList`, checked `i64` ops, and Stdlib v0 runtime
+- `crates/indra-cli` — `indra` CLI and LSP server
 
-## Fast start on a Mac
-    scripts/setup-mac.sh        # one time, run by you
-    # open this folder in Antigravity and run /sprint (see docs/COMMAND_SHEET.md)
-
-## Quick check (once `indra run` exists)
-    python3 tools/conformance.py --bin target/debug/indra
+## Quick Check
+```bash
+scripts/check.sh
+python3 tools/conformance.py --bin target/debug/indra --mode build --suite conformance
+```

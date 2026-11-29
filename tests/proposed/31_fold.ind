@@ -1,0 +1,17 @@
+#[test]
+fn test_fold() {
+    let xs = [1, 2, 3, 4, 5]
+    let sum = xs.fold(0, |acc: Int, x: Int| acc + x)
+    assert(sum == 15)
+    let sum_sq = xs.map(|x: Int| x * x).fold(0, |acc: Int, x: Int| acc + x)
+    assert(sum_sq == 55)
+}
+
+fn main() {
+    let xs = [1, 2, 3, 4, 5]
+    let sum = xs.fold(0, |acc: Int, x: Int| acc + x)
+    let sum_sq = xs.map(|x: Int| x * x).fold(0, |acc: Int, x: Int| acc + x)
+    print(sum)
+    print(sum_sq)
+}
+

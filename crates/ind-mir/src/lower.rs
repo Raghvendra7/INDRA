@@ -1743,6 +1743,83 @@ impl<'a> FnLowerer<'a> {
                         self.switch_to(exit_bb);
                         Ok((Operand::Copy(out_id), out_list_ty))
                     }
+                    (Type::List(inner), "fold") => {
+                        let (init_op, acc_ty) = self.lower_expr(&args[0], None)?;
+                        let Expr::Lambda { params, body, .. } = &args[1] else {
+                            return Err("`fold` expects (init, |acc: A, x: T| ...)".to_string());
+                        };
+                        let acc_name = params
+                            .first()
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "acc".to_string());
+                        let elem_name = params
+                            .get(1)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "x".to_string());
+                        let len_id =
+                            self.assign_to_new_local(Rvalue::ListLen(b_op.clone()), Type::Int);
+                        let idx_id = self.alloc_local(None, Type::Int);
+                        self.push_stmt(MirStmt::Assign(idx_id, Rvalue::Use(Operand::Int(0))));
+                        let acc_id = self.alloc_local(None, acc_ty.clone());
+                        self.push_stmt(MirStmt::Assign(acc_id, Rvalue::Use(init_op)));
+                        if is_refcounted(&acc_ty) {
+                            if let Some(rc_top) = self.rc_scopes.last_mut() {
+                                rc_top.push(acc_id);
+                            }
+                        }
+                        let head_bb = self.new_block();
+                        let body_bb = self.new_block();
+                        let exit_bb = self.new_block();
+                        self.terminate(Terminator::Goto(head_bb));
+
+                        self.switch_to(head_bb);
+                        let cond_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Lt,
+                                left: Operand::Copy(idx_id),
+                                right: Operand::Copy(len_id),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Copy(cond_id),
+                            then_bb: body_bb,
+                            else_bb: exit_bb,
+                        });
+
+                        self.switch_to(body_bb);
+                        self.push_scope();
+                        let item_id = self.assign_to_new_local(
+                            Rvalue::ListIndex {
+                                base: b_op,
+                                index: Operand::Copy(idx_id),
+                            },
+                            (*inner).clone(),
+                        );
+                        self.define_var(acc_name, acc_id, acc_ty.clone(), false);
+                        self.define_var(elem_name, item_id, (*inner).clone(), false);
+                        let (next_acc_op, _) = self.lower_expr(body, Some(&acc_ty))?;
+                        self.push_stmt(MirStmt::Assign(acc_id, Rvalue::Use(next_acc_op)));
+                        self.pop_scope()?;
+                        let next_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: Operand::Copy(idx_id),
+                                right: Operand::Int(1),
+                                ty: Type::Int,
+                            },
+                            Type::Int,
+                        );
+                        self.push_stmt(MirStmt::Assign(
+                            idx_id,
+                            Rvalue::Use(Operand::Copy(next_id)),
+                        ));
+                        self.terminate(Terminator::Goto(head_bb));
+
+                        self.switch_to(exit_bb);
+                        Ok((Operand::Copy(acc_id), acc_ty))
+                    }
                     (Type::Struct(tname), _) | (Type::Enum(tname), _) => {
                         let Some((mangled, param_tys, ret_ty)) = self
                             .prog

@@ -1105,6 +1105,7 @@ impl Checker {
                         _ => Type::List(Box::new(Type::Unknown)),
                     },
                     (Type::List(inner), "filter") => Type::List(inner),
+                    (Type::List(_), "fold") => arg_tys.first().cloned().unwrap_or(Type::Unknown),
                     (Type::Unknown, _) => Type::Unknown,
                     (Type::Struct(ref tname), _) | (Type::Enum(ref tname), _) => {
                         if let Some(sig) = self.methods.get(&(tname.clone(), name.clone())).cloned()
