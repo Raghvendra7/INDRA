@@ -23,3 +23,4 @@ fn main() {
     let u = User { name: "Ada", age: 36 }
     print(u.describe())
 }
+

@@ -16,3 +16,4 @@ fn test_multiline() {
 fn main() {
     print(card("IND-RA"))
 }
+

@@ -1,5 +1,7 @@
 //! `indra` command line entry point.
 
+mod lsp;
+
 use std::env;
 use std::fs;
 use std::process::{self, Command};
@@ -91,6 +93,7 @@ fn main() {
                 process::exit(2);
             }
         }
+        "lsp" => lsp::run_stdio(),
         "test" => {
             if let Some(path) = args.get(1) {
                 cmd_test(path);
