@@ -28,3 +28,7 @@ __pycache__/
 # Environment & secrets
 .env
 .env.*
+
+# Local AI agent rules & workflows (kept locally, not pushed)
+.agents/
+AGENTS.md
