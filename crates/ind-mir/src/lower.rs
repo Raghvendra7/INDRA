@@ -188,7 +188,7 @@ impl ProgramLowerer {
                             .insert(e.name.clone(), (e.type_params.clone(), Vec::new()));
                     }
                 }
-                Item::Fn(_) | Item::Import(_) | Item::Impl(_) => {}
+                Item::Fn(_) | Item::Import(_) | Item::Impl(_) | Item::Trait(_) => {}
             }
         }
         for item in &program.items {
@@ -250,7 +250,7 @@ impl ProgramLowerer {
                             .insert(f.name.clone(), (f.clone(), params, ret));
                     }
                 }
-                Item::Import(_) => {}
+                Item::Import(_) | Item::Trait(_) => {}
                 Item::Impl(imp) => {
                     let self_ty = if self.structs.borrow().contains_key(&imp.target) {
                         Type::Struct(imp.target.clone())

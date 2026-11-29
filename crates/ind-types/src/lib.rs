@@ -67,6 +67,7 @@ pub fn check(program: &Program) -> Vec<Diagnostic> {
 struct Checker {
     functions: HashMap<String, FnSig>,
     methods: HashMap<(String, String), FnSig>,
+    traits: HashMap<String, Vec<(String, FnSig)>>,
     current_self: Option<Type>,
     structs: HashMap<String, HashMap<String, Type>>,
     struct_params: HashMap<String, Vec<String>>,
@@ -83,6 +84,7 @@ impl Checker {
         Self {
             functions: HashMap::new(),
             methods: HashMap::new(),
+            traits: HashMap::new(),
             current_self: None,
             structs: HashMap::new(),
             struct_params: HashMap::new(),
@@ -177,7 +179,7 @@ impl Checker {
                     self.enum_params
                         .insert(e.name.clone(), e.type_params.clone());
                 }
-                Item::Fn(_) | Item::Import(_) | Item::Impl(_) => {}
+                Item::Fn(_) | Item::Import(_) | Item::Impl(_) | Item::Trait(_) => {}
             }
         }
         for item in &program.items {
@@ -221,6 +223,27 @@ impl Checker {
                     );
                 }
                 Item::Import(_) => {}
+                Item::Trait(tr) => {
+                    let mut sigs = Vec::new();
+                    for m in &tr.methods {
+                        let params = m.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
+                        let ret = m
+                            .ret_type
+                            .as_ref()
+                            .map(|t| self.resolve_type(t))
+                            .unwrap_or(Type::Unit);
+                        sigs.push((
+                            m.name.clone(),
+                            FnSig {
+                                type_params: Vec::new(),
+                                param_names: m.params.iter().map(|p| p.name.clone()).collect(),
+                                params,
+                                ret,
+                            },
+                        ));
+                    }
+                    self.traits.insert(tr.name.clone(), sigs);
+                }
                 Item::Impl(imp) => {
                     let self_ty = if self.structs.contains_key(&imp.target) {
                         Type::Struct(imp.target.clone())
@@ -248,6 +271,42 @@ impl Checker {
                         );
                     }
                     self.current_self = None;
+                    if let Some(tr_name) = &imp.trait_name {
+                        if let Some(req_methods) = self.traits.get(tr_name).cloned() {
+                            for (mname, req_sig) in req_methods {
+                                match self.methods.get(&(imp.target.clone(), mname.clone())) {
+                                    None => {
+                                        self.diags.push(Diagnostic::error(
+                                            "E0001",
+                                            format!(
+                                                "missing trait method `{mname}` in `impl {tr_name} for {}`",
+                                                imp.target
+                                            ),
+                                            imp.span,
+                                        ));
+                                    }
+                                    Some(actual_sig) => {
+                                        if !types_compatible(&req_sig.ret, &actual_sig.ret) {
+                                            self.diags.push(Diagnostic::error(
+                                                "E0002",
+                                                format!(
+                                                    "type mismatch: expected `{}`, found `{}`",
+                                                    req_sig.ret, actual_sig.ret
+                                                ),
+                                                imp.span,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            self.diags.push(Diagnostic::error(
+                                "E0001",
+                                format!("cannot find trait `{tr_name}` in this scope"),
+                                imp.span,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -257,6 +316,27 @@ impl Checker {
         for item in &program.items {
             match item {
                 Item::Fn(f) => self.check_fn(f, None),
+                Item::Trait(tr) => {
+                    let mut sigs = Vec::new();
+                    for m in &tr.methods {
+                        let params = m.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
+                        let ret = m
+                            .ret_type
+                            .as_ref()
+                            .map(|t| self.resolve_type(t))
+                            .unwrap_or(Type::Unit);
+                        sigs.push((
+                            m.name.clone(),
+                            FnSig {
+                                type_params: Vec::new(),
+                                param_names: m.params.iter().map(|p| p.name.clone()).collect(),
+                                params,
+                                ret,
+                            },
+                        ));
+                    }
+                    self.traits.insert(tr.name.clone(), sigs);
+                }
                 Item::Impl(imp) => {
                     for m in &imp.methods {
                         self.check_fn(m, Some(&imp.target));

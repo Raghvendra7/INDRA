@@ -106,7 +106,7 @@ impl Codegen {
                 Item::Enum(e) => {
                     self.enums.insert(e.name.clone(), Vec::new());
                 }
-                Item::Fn(_) | Item::Import(_) | Item::Impl(_) => {}
+                Item::Fn(_) | Item::Import(_) | Item::Impl(_) | Item::Trait(_) => {}
             }
         }
         for item in &program.items {
@@ -139,7 +139,7 @@ impl Codegen {
                         .unwrap_or(Type::Unit);
                     self.functions.insert(f.name.clone(), (params, ret));
                 }
-                Item::Import(_) | Item::Impl(_) => {}
+                Item::Import(_) | Item::Impl(_) | Item::Trait(_) => {}
             }
         }
     }

@@ -119,6 +119,7 @@ impl Parser {
                 TokenKind::Struct if !is_test => items.push(Item::Struct(self.parse_struct()?)),
                 TokenKind::Enum if !is_test => items.push(Item::Enum(self.parse_enum()?)),
                 TokenKind::Impl if !is_test => items.push(Item::Impl(self.parse_impl()?)),
+                TokenKind::Trait if !is_test => items.push(Item::Trait(self.parse_trait()?)),
                 _ => {
                     return Err(SyntaxError::new(
                         "expected top-level item (`fn`, `struct`, or `enum`)",
@@ -216,7 +217,14 @@ impl Parser {
 
     fn parse_impl(&mut self) -> Result<ImplBlock, SyntaxError> {
         let start = self.expect(TokenKind::Impl, "`impl`")?.span;
-        let (target, _) = self.expect_ident("type name")?;
+        let (first, _) = self.expect_ident("type or trait name")?;
+        let (trait_name, target) = if *self.peek_kind() == TokenKind::For {
+            self.advance();
+            let (t, _) = self.expect_ident("target type name")?;
+            (Some(first), t)
+        } else {
+            (None, first)
+        };
         self.skip_newlines();
         self.expect(TokenKind::LBrace, "`{`")?;
         let mut methods = Vec::new();
@@ -229,7 +237,72 @@ impl Parser {
         }
         let end = self.expect(TokenKind::RBrace, "`}`")?.span;
         Ok(ImplBlock {
+            trait_name,
             target,
+            methods,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_trait(&mut self) -> Result<TraitDef, SyntaxError> {
+        let start = self.expect(TokenKind::Trait, "`trait`")?.span;
+        let (name, _) = self.expect_ident("trait name")?;
+        self.skip_newlines();
+        self.expect(TokenKind::LBrace, "`{`")?;
+        let mut methods = Vec::new();
+        loop {
+            self.skip_sep();
+            if matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                break;
+            }
+            let mstart = self.expect(TokenKind::Fn, "`fn`")?.span;
+            let (mname, _) = self.expect_ident("method name")?;
+            self.expect(TokenKind::LParen, "`(`")?;
+            let mut params = Vec::new();
+            self.skip_newlines();
+            while *self.peek_kind() != TokenKind::RParen {
+                let (pname, pspan) = self.expect_ident("parameter name")?;
+                let ty = if pname == "self" && *self.peek_kind() != TokenKind::Colon {
+                    TypeExpr::Named {
+                        name: "Self".to_string(),
+                        args: Vec::new(),
+                        span: pspan,
+                    }
+                } else {
+                    self.expect(TokenKind::Colon, "`:`")?;
+                    self.parse_type()?
+                };
+                params.push(Param {
+                    name: pname,
+                    ty,
+                    default: None,
+                    span: pspan,
+                });
+                self.skip_newlines();
+                if *self.peek_kind() == TokenKind::Comma {
+                    self.advance();
+                    self.skip_newlines();
+                } else {
+                    break;
+                }
+            }
+            let end_paren = self.expect(TokenKind::RParen, "`)`")?.span;
+            let ret_type = if *self.peek_kind() == TokenKind::Colon {
+                self.advance();
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            methods.push(TraitMethodSig {
+                name: mname,
+                params,
+                ret_type,
+                span: mstart.merge(end_paren),
+            });
+        }
+        let end = self.expect(TokenKind::RBrace, "`}`")?.span;
+        Ok(TraitDef {
+            name,
             methods,
             span: start.merge(end),
         })

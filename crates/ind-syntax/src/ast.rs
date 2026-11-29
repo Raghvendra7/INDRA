@@ -14,10 +14,27 @@ pub enum Item {
     Struct(StructDef),
     Enum(EnumDef),
     Impl(ImplBlock),
+    Trait(TraitDef),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitDef {
+    pub name: String,
+    pub methods: Vec<TraitMethodSig>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitMethodSig {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_type: Option<TypeExpr>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplBlock {
+    pub trait_name: Option<String>,
     pub target: String,
     pub methods: Vec<FnDef>,
     pub span: Span,

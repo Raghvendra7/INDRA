@@ -29,7 +29,11 @@ fn format_item(out: &mut String, item: &Item) {
         Item::Struct(s) => format_struct(out, s),
         Item::Enum(e) => format_enum(out, e),
         Item::Impl(imp) => {
-            let _ = writeln!(out, "impl {} {{", imp.target);
+            if let Some(tr) = &imp.trait_name {
+                let _ = writeln!(out, "impl {tr} for {} {{", imp.target);
+            } else {
+                let _ = writeln!(out, "impl {} {{", imp.target);
+            }
             for (i, m) in imp.methods.iter().enumerate() {
                 if i > 0 {
                     out.push('\n');
@@ -44,6 +48,30 @@ fn format_item(out: &mut String, item: &Item) {
                     out.push_str(line);
                     out.push('\n');
                 }
+            }
+            out.push_str("}\n");
+        }
+        Item::Trait(tr) => {
+            let _ = writeln!(out, "trait {} {{", tr.name);
+            for m in &tr.methods {
+                let _ = write!(out, "    fn {}(", m.name);
+                for (i, p) in m.params.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    if p.name == "self" {
+                        out.push_str("self");
+                    } else {
+                        let _ = write!(out, "{}: ", p.name);
+                        format_type(out, &p.ty);
+                    }
+                }
+                out.push(')');
+                if let Some(ret) = &m.ret_type {
+                    out.push_str(": ");
+                    format_type(out, ret);
+                }
+                out.push('\n');
             }
             out.push_str("}\n");
         }
