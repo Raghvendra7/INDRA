@@ -140,6 +140,13 @@ impl Codegen {
         }
     }
 
+    fn c_field_type(&self, ty: &Type) -> String {
+        match ty {
+            Type::Unit => "int".to_string(),
+            _ => self.c_type(ty),
+        }
+    }
+
     fn c_type(&self, ty: &Type) -> String {
         match ty {
             Type::Int => "int64_t".to_string(),
@@ -195,6 +202,14 @@ impl Codegen {
             }
         }
 
+        // Generate function definitions first so all Option/Result monomorphizations are collected
+        let mut fn_out = String::new();
+        for item in &program.items {
+            if let Item::Fn(f) = item {
+                self.emit_fn(&mut fn_out, f)?;
+            }
+        }
+
         // Emit monomorphized Option<T> and Result<T, E>
         let opts: Vec<(String, Type)> = self
             .option_types
@@ -205,7 +220,7 @@ impl Codegen {
             let _ = writeln!(
                 out,
                 "typedef struct {{ int tag; {} val; }} {mangled};",
-                self.c_type(&inner)
+                self.c_field_type(&inner)
             );
         }
         let ress: Vec<(String, (Type, Type))> = self
@@ -217,8 +232,8 @@ impl Codegen {
             let _ = writeln!(
                 out,
                 "typedef struct {{ int tag; {} ok; {} err; }} {mangled};",
-                self.c_type(&ok),
-                self.c_type(&err)
+                self.c_field_type(&ok),
+                self.c_field_type(&err)
             );
         }
 
@@ -246,15 +261,11 @@ impl Codegen {
             }
         }
         out.push('\n');
+        out.push_str(&fn_out);
 
-        // Function definitions
-        for item in &program.items {
-            if let Item::Fn(f) = item {
-                self.emit_fn(&mut out, f)?;
-            }
-        }
-
-        out.push_str("int main(void) {\n    ind_fn_main();\n    return 0;\n}\n");
+        out.push_str(
+            "int main(int argc, char** argv) {\n    g_argc = argc;\n    g_argv = argv;\n    ind_fn_main();\n    return 0;\n}\n",
+        );
         Ok(out)
     }
 
@@ -648,11 +659,14 @@ impl Codegen {
             } => {
                 let (c_str, _) = self.emit_expr(out, cond, Some(&Type::Bool), indent)?;
                 if let Some(eb) = else_branch {
-                    let res_ty = expected.cloned().unwrap_or(Type::Unit);
+                    let inner_indent = format!("{indent}    ");
+                    let mut then_buf = String::new();
+                    let (t_expr, t_ty) =
+                        self.emit_block(&mut then_buf, then_branch, expected, &inner_indent)?;
+                    let res_ty = expected.cloned().unwrap_or(t_ty);
                     if res_ty == Type::Unit {
                         let _ = writeln!(out, "{indent}if ({c_str}) {{");
-                        let inner_indent = format!("{indent}    ");
-                        let _ = self.emit_block(out, then_branch, None, &inner_indent)?;
+                        out.push_str(&then_buf);
                         let _ = writeln!(out, "{indent}}} else {{");
                         let _ = self.emit_expr(out, eb, None, &inner_indent)?;
                         let _ = writeln!(out, "{indent}}}");
@@ -662,9 +676,7 @@ impl Codegen {
                         let cty = self.c_type(&res_ty);
                         let _ = writeln!(out, "{indent}{cty} {tmp};");
                         let _ = writeln!(out, "{indent}if ({c_str}) {{");
-                        let inner_indent = format!("{indent}    ");
-                        let (t_expr, _) =
-                            self.emit_block(out, then_branch, Some(&res_ty), &inner_indent)?;
+                        out.push_str(&then_buf);
                         if let Some(te) = t_expr {
                             let _ = writeln!(out, "{inner_indent}{tmp} = {te};");
                         }
@@ -727,6 +739,60 @@ impl Codegen {
                     let (a_str, _) = self.emit_expr(out, &args[0], Some(&Type::String), indent)?;
                     let _ = writeln!(out, "{indent}ind_panic(({a_str})->data);");
                     Ok((String::new(), Type::Unit))
+                }
+                "args" => Ok(("ind_args()".to_string(), Type::List(Box::new(Type::String)))),
+                "read_stdin" => {
+                    let res_ty = Type::Result(Box::new(Type::String), Box::new(Type::String));
+                    self.result_types
+                        .insert(mangle_type(&res_ty), (Type::String, Type::String));
+                    let rvar = self.fresh("stdin");
+                    let cty = self.c_type(&res_ty);
+                    let _ = writeln!(out, "{indent}{cty} {rvar};");
+                    let _ = writeln!(out, "{indent}IndStr {rvar}_err = NULL;");
+                    let _ = writeln!(
+                        out,
+                        "{indent}IndStr {rvar}_ok = ind_read_all_fp(stdin, &{rvar}_err);"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{indent}if ({rvar}_ok) {{ {rvar}.tag = 0; {rvar}.ok = {rvar}_ok; }} else {{ {rvar}.tag = 1; {rvar}.err = {rvar}_err; }}"
+                    );
+                    Ok((rvar, res_ty))
+                }
+                "read_file" => {
+                    let (p_str, _) = self.emit_expr(out, &args[0], Some(&Type::String), indent)?;
+                    let res_ty = Type::Result(Box::new(Type::String), Box::new(Type::String));
+                    self.result_types
+                        .insert(mangle_type(&res_ty), (Type::String, Type::String));
+                    let rvar = self.fresh("rf");
+                    let cty = self.c_type(&res_ty);
+                    let _ = writeln!(out, "{indent}{cty} {rvar};");
+                    let _ = writeln!(out, "{indent}IndStr {rvar}_err = NULL;");
+                    let _ = writeln!(
+                        out,
+                        "{indent}IndStr {rvar}_ok = ind_read_file({p_str}, &{rvar}_err);"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{indent}if ({rvar}_ok) {{ {rvar}.tag = 0; {rvar}.ok = {rvar}_ok; }} else {{ {rvar}.tag = 1; {rvar}.err = {rvar}_err; }}"
+                    );
+                    Ok((rvar, res_ty))
+                }
+                "write_file" => {
+                    let (p_str, _) = self.emit_expr(out, &args[0], Some(&Type::String), indent)?;
+                    let (c_str, _) = self.emit_expr(out, &args[1], Some(&Type::String), indent)?;
+                    let res_ty = Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+                    self.result_types
+                        .insert(mangle_type(&res_ty), (Type::Unit, Type::String));
+                    let rvar = self.fresh("wf");
+                    let cty = self.c_type(&res_ty);
+                    let _ = writeln!(out, "{indent}{cty} {rvar};");
+                    let _ = writeln!(out, "{indent}IndStr {rvar}_err = NULL;");
+                    let _ = writeln!(
+                        out,
+                        "{indent}if (ind_write_file({p_str}, {c_str}, &{rvar}_err)) {{ {rvar}.tag = 0; {rvar}.ok = 0; }} else {{ {rvar}.tag = 1; {rvar}.err = {rvar}_err; }}"
+                    );
+                    Ok((rvar, res_ty))
                 }
                 "Some" => {
                     let inner_hint = match expected {
@@ -813,6 +879,15 @@ impl Codegen {
                 match (b_ty, name.as_str()) {
                     (Type::List(_), "len") => Ok((format!("((int64_t)({b_str})->len)"), Type::Int)),
                     (Type::String, "len") => Ok((format!("((int64_t)({b_str})->len)"), Type::Int)),
+                    (Type::String, "lines") => Ok((
+                        format!("ind_str_lines({b_str})"),
+                        Type::List(Box::new(Type::String)),
+                    )),
+                    (Type::String, "contains") => {
+                        let (sub_str, _) =
+                            self.emit_expr(out, &args[0], Some(&Type::String), indent)?;
+                        Ok((format!("ind_str_contains({b_str}, {sub_str})"), Type::Bool))
+                    }
                     (Type::List(inner), "push") => {
                         let (a_str, _) = self.emit_expr(out, &args[0], Some(&inner), indent)?;
                         let ecty = self.c_type(&inner);
@@ -1162,6 +1237,105 @@ static void* ind_list_get_ptr(IndList l, int64_t idx) {
         ind_panic("index out of bounds");
     }
     return l->data + (size_t)idx * l->elem_size;
+}
+
+static int g_argc = 0;
+static char** g_argv = NULL;
+
+static IndList ind_args(void) {
+    IndList l = ind_list_new(sizeof(IndStr));
+    for (int i = 1; i < g_argc; i++) {
+        IndStr s = ind_str_lit(g_argv[i]);
+        ind_list_push(l, &s);
+    }
+    return l;
+}
+
+static IndStr ind_str_slice(const char* p, size_t len) {
+    IndStr obj = (IndStr)malloc(sizeof(IndStrObj) + len + 1);
+    if (!obj) ind_panic("out of memory");
+    obj->rc = 1;
+    obj->len = len;
+    memcpy(obj->data, p, len);
+    obj->data[len] = '\0';
+    return obj;
+}
+
+static IndList ind_str_lines(IndStr s) {
+    IndList l = ind_list_new(sizeof(IndStr));
+    size_t i = 0;
+    while (i < s->len) {
+        size_t start = i;
+        while (i < s->len && s->data[i] != '\n') i++;
+        size_t end = i;
+        if (end > start && s->data[end - 1] == '\r') end--;
+        IndStr line = ind_str_slice(s->data + start, end - start);
+        ind_list_push(l, &line);
+        if (i < s->len && s->data[i] == '\n') i++;
+    }
+    return l;
+}
+
+static bool ind_str_contains(IndStr s, IndStr sub) {
+    if (sub->len == 0) return true;
+    if (sub->len > s->len) return false;
+    for (size_t i = 0; i <= s->len - sub->len; i++) {
+        if (memcmp(s->data + i, sub->data, sub->len) == 0) return true;
+    }
+    return false;
+}
+
+static IndStr ind_read_all_fp(FILE* fp, IndStr* out_err) {
+    size_t cap = 4096;
+    size_t len = 0;
+    char* buf = (char*)malloc(cap);
+    if (!buf) ind_panic("out of memory");
+    for (;;) {
+        if (len + 1024 > cap) {
+            cap *= 2;
+            buf = (char*)realloc(buf, cap);
+            if (!buf) ind_panic("out of memory");
+        }
+        size_t n = fread(buf + len, 1, cap - len - 1, fp);
+        len += n;
+        if (n == 0) {
+            if (ferror(fp)) {
+                free(buf);
+                *out_err = ind_str_lit("i/o read error");
+                return NULL;
+            }
+            break;
+        }
+    }
+    IndStr res = ind_str_slice(buf, len);
+    free(buf);
+    return res;
+}
+
+static IndStr ind_read_file(IndStr path, IndStr* out_err) {
+    FILE* fp = fopen(path->data, "rb");
+    if (!fp) {
+        *out_err = ind_str_lit("failed to open file");
+        return NULL;
+    }
+    IndStr res = ind_read_all_fp(fp, out_err);
+    fclose(fp);
+    return res;
+}
+
+static bool ind_write_file(IndStr path, IndStr content, IndStr* out_err) {
+    FILE* fp = fopen(path->data, "wb");
+    if (!fp) {
+        *out_err = ind_str_lit("failed to open file for writing");
+        return false;
+    }
+    size_t n = fwrite(content->data, 1, content->len, fp);
+    fclose(fp);
+    if (n != content->len) {
+        *out_err = ind_str_lit("short write");
+        return false;
+    }
+    return true;
 }
 
 "#;
