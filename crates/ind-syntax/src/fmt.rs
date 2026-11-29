@@ -27,6 +27,9 @@ fn format_item(out: &mut String, item: &Item) {
 }
 
 fn format_fn(out: &mut String, f: &FnDef) {
+    if f.is_test {
+        out.push_str("#[test]\n");
+    }
     let _ = write!(out, "fn {}(", f.name);
     for (i, p) in f.params.iter().enumerate() {
         if i > 0 {

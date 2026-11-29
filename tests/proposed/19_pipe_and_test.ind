@@ -1,0 +1,22 @@
+fn add(a: Int, b: Int): Int {
+    a + b
+}
+
+fn double(x: Int): Int {
+    x * 2
+}
+
+#[test]
+fn test_pipe_and_assert() {
+    let res = 2 |> add(3) |> double
+    assert(res == 10, "expected 10")
+}
+
+#[test]
+fn test_pipe_chain() {
+    assert(5 |> double |> add(1) == 11)
+}
+
+fn main() {
+    2 |> add(3) |> double |> print
+}

@@ -903,6 +903,26 @@ impl<'a> FnLowerer<'a> {
                     self.terminate(Terminator::Unreachable);
                     Ok((Operand::Unit, Type::Unknown))
                 }
+                "assert" => {
+                    let (cond_op, _) = self.lower_expr(&args[0], Some(&Type::Bool))?;
+                    let msg_op = if let Some(m) = args.get(1) {
+                        self.lower_expr(m, Some(&Type::String))?.0
+                    } else {
+                        Operand::Str("assertion failed".to_string())
+                    };
+                    let ok_bb = self.new_block();
+                    let fail_bb = self.new_block();
+                    self.terminate(Terminator::Branch {
+                        cond: cond_op,
+                        then_bb: ok_bb,
+                        else_bb: fail_bb,
+                    });
+                    self.switch_to(fail_bb);
+                    self.push_stmt(MirStmt::Panic(msg_op));
+                    self.terminate(Terminator::Unreachable);
+                    self.switch_to(ok_bb);
+                    Ok((Operand::Unit, Type::Unit))
+                }
                 "Some" => {
                     let inner_hint = match expected {
                         Some(Type::Option(inner)) => Some((**inner).clone()),

@@ -49,6 +49,8 @@ pub enum TokenKind {
     Dot,
     DotDot,
     FatArrow,
+    PipeGt,
+    Hash,
     Question,
 
     // Operators
@@ -388,6 +390,7 @@ impl<'a> Lexer<'a> {
             ',' => TokenKind::Comma,
             ':' => TokenKind::Colon,
             ';' => TokenKind::Semi,
+            '#' => TokenKind::Hash,
             '?' => TokenKind::Question,
             '+' => TokenKind::Plus,
             '-' => TokenKind::Minus,
@@ -444,6 +447,10 @@ impl<'a> Lexer<'a> {
             '|' if self.peek() == Some('|') => {
                 self.advance();
                 TokenKind::OrOr
+            }
+            '|' if self.peek() == Some('>') => {
+                self.advance();
+                TokenKind::PipeGt
             }
             other => {
                 let end = self.current_pos();

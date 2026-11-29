@@ -10,20 +10,28 @@ use ind_syntax::ast::UnaryOp;
 use crate::{eval_binary, RuntimeError, Value};
 
 pub fn run_mir(program: &MirProgram, args: &[String]) -> Result<(), RuntimeError> {
+    run_mir_fn(program, "main", args)
+}
+
+pub fn run_mir_fn(
+    program: &MirProgram,
+    fn_name: &str,
+    args: &[String],
+) -> Result<(), RuntimeError> {
     let mut functions = HashMap::new();
     for f in &program.functions {
         functions.insert(f.name.clone(), f);
     }
-    let main_fn = functions
-        .get("main")
+    let entry_fn = functions
+        .get(fn_name)
         .copied()
-        .ok_or_else(|| RuntimeError::err("missing `main` function"))?;
+        .ok_or_else(|| RuntimeError::err(format!("missing `{fn_name}` function")))?;
     let interp = MirInterp {
         program,
         functions,
         cli_args: args.to_vec(),
     };
-    let _ = interp.call_fn(main_fn, Vec::new())?;
+    let _ = interp.call_fn(entry_fn, Vec::new())?;
     Ok(())
 }
 

@@ -1,7 +1,7 @@
 //! Interpreter for IND-RA Core 0 (AST and MIR).
 
 pub mod mir;
-pub use mir::run_mir;
+pub use mir::{run_mir, run_mir_fn};
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};

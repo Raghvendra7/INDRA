@@ -89,11 +89,34 @@ impl Parser {
         let mut items = Vec::new();
         loop {
             self.skip_sep();
+            let mut is_test = false;
+            if *self.peek_kind() == TokenKind::Hash {
+                self.advance();
+                self.expect(TokenKind::LBracket, "`[`")?;
+                let (attr, attr_span) = self.expect_ident("attribute name")?;
+                if attr != "test" {
+                    return Err(SyntaxError::new(
+                        format!("unknown attribute `#{attr}`"),
+                        attr_span,
+                    ));
+                }
+                self.expect(TokenKind::RBracket, "`]`")?;
+                self.skip_newlines();
+                is_test = true;
+            }
             match self.peek_kind() {
-                TokenKind::Eof => break,
-                TokenKind::Fn => items.push(Item::Fn(self.parse_fn()?)),
-                TokenKind::Struct => items.push(Item::Struct(self.parse_struct()?)),
-                TokenKind::Enum => items.push(Item::Enum(self.parse_enum()?)),
+                TokenKind::Eof => {
+                    if is_test {
+                        return Err(SyntaxError::new(
+                            "expected `fn` after `#[test]`",
+                            self.peek().span,
+                        ));
+                    }
+                    break;
+                }
+                TokenKind::Fn => items.push(Item::Fn(self.parse_fn(is_test)?)),
+                TokenKind::Struct if !is_test => items.push(Item::Struct(self.parse_struct()?)),
+                TokenKind::Enum if !is_test => items.push(Item::Enum(self.parse_enum()?)),
                 _ => {
                     return Err(SyntaxError::new(
                         "expected top-level item (`fn`, `struct`, or `enum`)",
@@ -105,7 +128,7 @@ impl Parser {
         Ok(Program { items })
     }
 
-    fn parse_fn(&mut self) -> Result<FnDef, SyntaxError> {
+    fn parse_fn(&mut self, is_test: bool) -> Result<FnDef, SyntaxError> {
         let start = self.expect(TokenKind::Fn, "`fn`")?.span;
         let (name, name_span) = self.expect_ident("function name")?;
         self.expect(TokenKind::LParen, "`(`")?;
@@ -139,6 +162,7 @@ impl Parser {
         let body = self.parse_block()?;
         let span = start.merge(body.span);
         Ok(FnDef {
+            is_test,
             name,
             name_span,
             params,
@@ -483,6 +507,29 @@ impl Parser {
                 _ => {}
             }
 
+            if *self.peek_kind() == TokenKind::PipeGt && 9 >= min_bp {
+                self.advance();
+                self.skip_newlines();
+                let rhs = self.parse_expr_bp(10, allow_struct)?;
+                let span = lhs.span().merge(rhs.span());
+                lhs = match rhs {
+                    Expr::Call {
+                        callee,
+                        mut args,
+                        span: _,
+                    } => {
+                        args.insert(0, lhs);
+                        Expr::Call { callee, args, span }
+                    }
+                    other => Expr::Call {
+                        callee: Box::new(other),
+                        args: vec![lhs],
+                        span,
+                    },
+                };
+                continue;
+            }
+
             let Some((op, l_bp, r_bp)) = infix_bp(self.peek_kind()) else {
                 break;
             };
@@ -777,11 +824,11 @@ fn infix_bp(kind: &TokenKind) -> Option<(BinaryOp, u8, u8)> {
         TokenKind::LtEq => (BinaryOp::LtEq, 7, 8),
         TokenKind::Gt => (BinaryOp::Gt, 7, 8),
         TokenKind::GtEq => (BinaryOp::GtEq, 7, 8),
-        TokenKind::Plus => (BinaryOp::Add, 9, 10),
-        TokenKind::Minus => (BinaryOp::Sub, 9, 10),
-        TokenKind::Star => (BinaryOp::Mul, 11, 12),
-        TokenKind::Slash => (BinaryOp::Div, 11, 12),
-        TokenKind::Percent => (BinaryOp::Rem, 11, 12),
+        TokenKind::Plus => (BinaryOp::Add, 11, 12),
+        TokenKind::Minus => (BinaryOp::Sub, 11, 12),
+        TokenKind::Star => (BinaryOp::Mul, 13, 14),
+        TokenKind::Slash => (BinaryOp::Div, 13, 14),
+        TokenKind::Percent => (BinaryOp::Rem, 13, 14),
         _ => return None,
     };
     Some(op)

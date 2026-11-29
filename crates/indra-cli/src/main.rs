@@ -71,6 +71,13 @@ fn main() {
             };
             cmd_fmt(path, check_only);
         }
+        "test" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("usage: indra test <file.ind>");
+                process::exit(2);
+            };
+            cmd_test(path);
+        }
         other => {
             eprintln!("indra: unknown subcommand `{other}`");
             process::exit(2);
@@ -202,6 +209,54 @@ fn cmd_fmt(path: &str, check_only: bool) {
             eprintln!("indra: failed to write `{path}`: {e}");
             process::exit(1);
         }
+    }
+}
+
+fn cmd_test(path: &str) {
+    let src = read_source(path);
+    let program = parse_source(path, &src);
+    let diags = ind_types::check(&program);
+    if !diags.is_empty() {
+        for d in &diags {
+            eprintln!(
+                "{path}:{}:{}: error[{}]: {}",
+                d.span.start.line, d.span.start.col, d.code, d.message
+            );
+        }
+        process::exit(1);
+    }
+    let mir = match ind_mir::lower(&program) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+    };
+    let test_names: Vec<String> = program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ind_syntax::ast::Item::Fn(f) if f.is_test => Some(f.name.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    for name in &test_names {
+        match ind_interp::run_mir_fn(&mir, name, &[]) {
+            Ok(()) => {
+                println!("test {name} ... ok");
+                passed += 1;
+            }
+            Err(e) => {
+                println!("test {name} ... FAILED ({})", e.message);
+                failed += 1;
+            }
+        }
+    }
+    println!("{passed} passed; {failed} failed");
+    if failed > 0 {
+        process::exit(1);
     }
 }
 

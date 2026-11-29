@@ -16,6 +16,7 @@ pub enum Item {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDef {
+    pub is_test: bool,
     pub name: String,
     pub name_span: Span,
     pub params: Vec<Param>,

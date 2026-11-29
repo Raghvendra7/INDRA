@@ -656,6 +656,27 @@ impl Checker {
             Expr::Ident(name, cspan) => match name.as_str() {
                 "print" => Type::Unit,
                 "panic" => Type::Unknown,
+                "assert" => {
+                    if let Some(cond_ty) = arg_tys.first() {
+                        if !types_compatible(&Type::Bool, cond_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `Bool`, found `{cond_ty}`"),
+                                args[0].span(),
+                            ));
+                        }
+                    }
+                    if let Some(msg_ty) = arg_tys.get(1) {
+                        if !types_compatible(&Type::String, msg_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `String`, found `{msg_ty}`"),
+                                args[1].span(),
+                            ));
+                        }
+                    }
+                    Type::Unit
+                }
                 "args" => Type::List(Box::new(Type::String)),
                 "read_stdin" => Type::Result(Box::new(Type::String), Box::new(Type::String)),
                 "read_file" => {
