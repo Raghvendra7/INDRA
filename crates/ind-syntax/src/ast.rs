@@ -25,6 +25,7 @@ pub struct ImportDecl {
 pub struct FnDef {
     pub is_test: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub name_span: Span,
     pub params: Vec<Param>,
     pub ret_type: Option<TypeExpr>,

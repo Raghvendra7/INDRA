@@ -155,6 +155,7 @@ impl Parser {
     fn parse_fn(&mut self, is_test: bool) -> Result<FnDef, SyntaxError> {
         let start = self.expect(TokenKind::Fn, "`fn`")?.span;
         let (name, name_span) = self.expect_ident("function name")?;
+        let type_params = self.parse_type_params()?;
         self.expect(TokenKind::LParen, "`(`")?;
         let mut params = Vec::new();
         self.skip_newlines();
@@ -188,6 +189,7 @@ impl Parser {
         Ok(FnDef {
             is_test,
             name,
+            type_params,
             name_span,
             params,
             ret_type,

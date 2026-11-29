@@ -14,9 +14,12 @@ pub fn lower(program: &Program) -> Result<MirProgram, String> {
     let mut functions = Vec::new();
     for item in &program.items {
         if let Item::Fn(f) = item {
-            functions.push(lowerer.lower_fn(f)?);
+            if f.type_params.is_empty() {
+                functions.push(lowerer.lower_fn(f)?);
+            }
         }
     }
+    functions.extend(lowerer.extra_fns.into_inner());
     Ok(MirProgram {
         structs: lowerer.structs.into_inner(),
         enums: lowerer.enums.into_inner(),
@@ -28,14 +31,20 @@ type StructFields = Vec<(String, Type)>;
 type GenericStructDef = (Vec<String>, StructFields);
 type EnumVariants = Vec<(String, Vec<Type>)>;
 type GenericEnumDef = (Vec<String>, EnumVariants);
+type GenericFnDef = (FnDef, Vec<Type>, Type);
 
 struct ProgramLowerer {
     structs: RefCell<HashMap<String, StructFields>>,
     generic_structs: HashMap<String, GenericStructDef>,
+    struct_inst_args: RefCell<HashMap<String, (String, Vec<Type>)>>,
     enums: RefCell<HashMap<String, EnumVariants>>,
     generic_enums: HashMap<String, GenericEnumDef>,
+    enum_inst_args: RefCell<HashMap<String, (String, Vec<Type>)>>,
     type_param_scope: HashSet<String>,
     fn_sigs: HashMap<String, (Vec<Type>, Type)>,
+    generic_fns: HashMap<String, GenericFnDef>,
+    instantiated_fn_names: RefCell<HashSet<String>>,
+    extra_fns: RefCell<Vec<MirFn>>,
 }
 
 impl ProgramLowerer {
@@ -43,16 +52,24 @@ impl ProgramLowerer {
         Self {
             structs: RefCell::new(HashMap::new()),
             generic_structs: HashMap::new(),
+            struct_inst_args: RefCell::new(HashMap::new()),
             enums: RefCell::new(HashMap::new()),
             generic_enums: HashMap::new(),
+            enum_inst_args: RefCell::new(HashMap::new()),
             type_param_scope: HashSet::new(),
             fn_sigs: HashMap::new(),
+            generic_fns: HashMap::new(),
+            instantiated_fn_names: RefCell::new(HashSet::new()),
+            extra_fns: RefCell::new(Vec::new()),
         }
     }
 
     fn instantiate_struct(&self, name: &str, args: &[Type]) -> String {
         let mangled = mangle_inst(name, args);
         if !self.structs.borrow().contains_key(&mangled) {
+            self.struct_inst_args
+                .borrow_mut()
+                .insert(mangled.clone(), (name.to_string(), args.to_vec()));
             if let Some((tparams, fields)) = self.generic_structs.get(name) {
                 let subst: HashMap<String, Type> =
                     tparams.iter().cloned().zip(args.iter().cloned()).collect();
@@ -69,6 +86,9 @@ impl ProgramLowerer {
     fn instantiate_enum(&self, name: &str, args: &[Type]) -> String {
         let mangled = mangle_inst(name, args);
         if !self.enums.borrow().contains_key(&mangled) {
+            self.enum_inst_args
+                .borrow_mut()
+                .insert(mangled.clone(), (name.to_string(), args.to_vec()));
             if let Some((tparams, variants)) = self.generic_enums.get(name) {
                 let subst: HashMap<String, Type> =
                     tparams.iter().cloned().zip(args.iter().cloned()).collect();
@@ -104,11 +124,19 @@ impl ProgramLowerer {
                 _ if self.type_param_scope.contains(name) => Type::Param(name.clone()),
                 _ if self.generic_structs.contains_key(name) => {
                     let resolved: Vec<Type> = args.iter().map(|a| self.resolve_type(a)).collect();
-                    Type::Struct(self.instantiate_struct(name, &resolved))
+                    if resolved.iter().any(has_type_param) {
+                        Type::GenericStruct(name.clone(), resolved)
+                    } else {
+                        Type::Struct(self.instantiate_struct(name, &resolved))
+                    }
                 }
                 _ if self.generic_enums.contains_key(name) => {
                     let resolved: Vec<Type> = args.iter().map(|a| self.resolve_type(a)).collect();
-                    Type::Enum(self.instantiate_enum(name, &resolved))
+                    if resolved.iter().any(has_type_param) {
+                        Type::GenericEnum(name.clone(), resolved)
+                    } else {
+                        Type::Enum(self.instantiate_enum(name, &resolved))
+                    }
                 }
                 _ if self.structs.borrow().contains_key(name) => Type::Struct(name.clone()),
                 _ if self.enums.borrow().contains_key(name) => Type::Enum(name.clone()),
@@ -175,16 +203,75 @@ impl ProgramLowerer {
                     }
                 }
                 Item::Fn(f) => {
-                    let params = f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
+                    self.type_param_scope = f.type_params.iter().cloned().collect();
+                    let params: Vec<Type> =
+                        f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
                     let ret = f
                         .ret_type
                         .as_ref()
                         .map(|t| self.resolve_type(t))
                         .unwrap_or(Type::Unit);
-                    self.fn_sigs.insert(f.name.clone(), (params, ret));
+                    self.type_param_scope.clear();
+                    if f.type_params.is_empty() {
+                        self.fn_sigs.insert(f.name.clone(), (params, ret));
+                    } else {
+                        self.generic_fns
+                            .insert(f.name.clone(), (f.clone(), params, ret));
+                    }
                 }
                 Item::Import(_) => {}
             }
+        }
+    }
+
+    fn instantiate_fn(
+        &self,
+        name: &str,
+        mangled: &str,
+        subst: &HashMap<String, Type>,
+    ) -> Result<(), String> {
+        if !self
+            .instantiated_fn_names
+            .borrow_mut()
+            .insert(mangled.to_string())
+        {
+            return Ok(());
+        }
+        let (fdef, raw_params, raw_ret) = self
+            .generic_fns
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("unknown generic function `{name}`"))?;
+        let param_tys: Vec<Type> = raw_params
+            .iter()
+            .map(|t| self.subst_and_inst(t, subst))
+            .collect();
+        let ret_ty = self.subst_and_inst(&raw_ret, subst);
+        let mir_fn = self.lower_fn_inner(&fdef, mangled.to_string(), param_tys, ret_ty)?;
+        self.extra_fns.borrow_mut().push(mir_fn);
+        Ok(())
+    }
+
+    fn subst_and_inst(&self, ty: &Type, subst: &HashMap<String, Type>) -> Type {
+        match ty {
+            Type::Param(p) => subst.get(p).cloned().unwrap_or(Type::Unknown),
+            Type::List(t) => Type::List(Box::new(self.subst_and_inst(t, subst))),
+            Type::Option(t) => Type::Option(Box::new(self.subst_and_inst(t, subst))),
+            Type::Result(o, e) => Type::Result(
+                Box::new(self.subst_and_inst(o, subst)),
+                Box::new(self.subst_and_inst(e, subst)),
+            ),
+            Type::GenericStruct(n, args) => {
+                let resolved: Vec<Type> =
+                    args.iter().map(|a| self.subst_and_inst(a, subst)).collect();
+                Type::Struct(self.instantiate_struct(n, &resolved))
+            }
+            Type::GenericEnum(n, args) => {
+                let resolved: Vec<Type> =
+                    args.iter().map(|a| self.subst_and_inst(a, subst)).collect();
+                Type::Enum(self.instantiate_enum(n, &resolved))
+            }
+            other => other.clone(),
         }
     }
 
@@ -194,7 +281,16 @@ impl ProgramLowerer {
             .get(&f.name)
             .cloned()
             .unwrap_or_else(|| (Vec::new(), Type::Unit));
+        self.lower_fn_inner(f, f.name.clone(), param_tys, ret_ty)
+    }
 
+    fn lower_fn_inner(
+        &self,
+        f: &FnDef,
+        fn_name: String,
+        param_tys: Vec<Type>,
+        ret_ty: Type,
+    ) -> Result<MirFn, String> {
         let mut fl = FnLowerer {
             prog: self,
             ret_ty: ret_ty.clone(),
@@ -241,7 +337,7 @@ impl ProgramLowerer {
         }
 
         Ok(MirFn {
-            name: f.name.clone(),
+            name: fn_name,
             params,
             ret: ret_ty,
             locals: fl.locals,
@@ -1175,6 +1271,50 @@ impl<'a> FnLowerer<'a> {
                     Ok((Operand::Copy(id), ty))
                 }
                 _ => {
+                    if let Some((fdef, raw_params, raw_ret)) =
+                        self.prog.generic_fns.get(name).cloned()
+                    {
+                        let mut arg_ops = Vec::with_capacity(args.len());
+                        let mut arg_tys = Vec::with_capacity(args.len());
+                        for arg in args {
+                            let (op, ty) = self.lower_expr(arg, None)?;
+                            arg_ops.push(op);
+                            arg_tys.push(ty);
+                        }
+                        let mut subst = HashMap::new();
+                        for (pty, aty) in raw_params.iter().zip(arg_tys.iter()) {
+                            self.infer_call_subst(pty, aty, &mut subst);
+                        }
+                        let type_args: Vec<Type> = fdef
+                            .type_params
+                            .iter()
+                            .map(|tp| subst.get(tp).cloned().unwrap_or(Type::Int))
+                            .collect();
+                        let mangled = mangle_inst(name, &type_args);
+                        let ret_ty = self.prog.subst_and_inst(&raw_ret, &subst);
+                        self.prog.instantiate_fn(name, &mangled, &subst)?;
+                        if ret_ty == Type::Unit {
+                            self.push_stmt(MirStmt::Call {
+                                dst: None,
+                                callee: mangled,
+                                args: arg_ops,
+                            });
+                            return Ok((Operand::Unit, Type::Unit));
+                        } else {
+                            let id = self.alloc_local(None, ret_ty.clone());
+                            self.push_stmt(MirStmt::Call {
+                                dst: Some(id),
+                                callee: mangled,
+                                args: arg_ops,
+                            });
+                            if is_refcounted(&ret_ty) {
+                                if let Some(rc_top) = self.rc_scopes.last_mut() {
+                                    rc_top.push(id);
+                                }
+                            }
+                            return Ok((Operand::Copy(id), ret_ty));
+                        }
+                    }
                     let (param_tys, ret_ty) = self
                         .prog
                         .fn_sigs
@@ -1541,6 +1681,52 @@ impl<'a> FnLowerer<'a> {
                 }
                 _ => {}
             },
+            _ => {}
+        }
+    }
+}
+
+fn has_type_param(ty: &Type) -> bool {
+    match ty {
+        Type::Param(_) => true,
+        Type::List(t) | Type::Option(t) => has_type_param(t),
+        Type::Result(o, e) => has_type_param(o) || has_type_param(e),
+        Type::GenericStruct(_, a) | Type::GenericEnum(_, a) => a.iter().any(has_type_param),
+        _ => false,
+    }
+}
+
+impl<'a> FnLowerer<'a> {
+    fn infer_call_subst(&self, pat: &Type, actual: &Type, subst: &mut HashMap<String, Type>) {
+        match (pat, actual) {
+            (Type::Param(p), _) => {
+                subst.entry(p.clone()).or_insert_with(|| actual.clone());
+            }
+            (Type::List(p), Type::List(a)) | (Type::Option(p), Type::Option(a)) => {
+                self.infer_call_subst(p, a, subst);
+            }
+            (Type::Result(po, pe), Type::Result(ao, ae)) => {
+                self.infer_call_subst(po, ao, subst);
+                self.infer_call_subst(pe, ae, subst);
+            }
+            (Type::GenericStruct(gn, pa), Type::Struct(mangled)) => {
+                if let Some((orig, aa)) = self.prog.struct_inst_args.borrow().get(mangled) {
+                    if orig == gn {
+                        for (p, a) in pa.iter().zip(aa.iter()) {
+                            self.infer_call_subst(p, a, subst);
+                        }
+                    }
+                }
+            }
+            (Type::GenericEnum(gn, pa), Type::Enum(mangled)) => {
+                if let Some((orig, aa)) = self.prog.enum_inst_args.borrow().get(mangled) {
+                    if orig == gn {
+                        for (p, a) in pa.iter().zip(aa.iter()) {
+                            self.infer_call_subst(p, a, subst);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }

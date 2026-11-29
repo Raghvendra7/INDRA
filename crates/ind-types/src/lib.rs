@@ -51,6 +51,7 @@ impl fmt::Display for Type {
 
 #[derive(Debug, Clone)]
 struct FnSig {
+    type_params: Vec<String>,
     params: Vec<Type>,
     ret: Type,
 }
@@ -195,13 +196,22 @@ impl Checker {
                     self.enums.insert(e.name.clone(), variants);
                 }
                 Item::Fn(f) => {
+                    self.type_param_scope = f.type_params.iter().cloned().collect();
                     let params = f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
                     let ret = f
                         .ret_type
                         .as_ref()
                         .map(|t| self.resolve_type(t))
                         .unwrap_or(Type::Unit);
-                    self.functions.insert(f.name.clone(), FnSig { params, ret });
+                    self.type_param_scope.clear();
+                    self.functions.insert(
+                        f.name.clone(),
+                        FnSig {
+                            type_params: f.type_params.clone(),
+                            params,
+                            ret,
+                        },
+                    );
                 }
                 Item::Import(_) => {}
             }
@@ -218,9 +228,11 @@ impl Checker {
 
     fn check_fn(&mut self, f: &FnDef) {
         let sig = self.functions.get(&f.name).cloned().unwrap_or(FnSig {
+            type_params: Vec::new(),
             params: Vec::new(),
             ret: Type::Unit,
         });
+        self.type_param_scope = f.type_params.iter().cloned().collect();
         self.current_ret = sig.ret.clone();
         self.push_scope();
         for (p, ty) in f.params.iter().zip(sig.params.iter()) {
@@ -235,6 +247,7 @@ impl Checker {
             ));
         }
         self.pop_scope();
+        self.type_param_scope.clear();
     }
 
     fn check_block(&mut self, block: &Block) -> Type {
@@ -805,18 +818,33 @@ impl Checker {
                         ));
                         return Type::Unknown;
                     };
+                    let mut subst = HashMap::new();
+                    if !sig.type_params.is_empty() {
+                        for (expected, actual) in sig.params.iter().zip(arg_tys.iter()) {
+                            infer_subst(expected, actual, &mut subst);
+                        }
+                    }
                     for (idx, (expected, actual)) in
                         sig.params.iter().zip(arg_tys.iter()).enumerate()
                     {
-                        if !types_compatible(expected, actual) {
+                        let concrete = if sig.type_params.is_empty() {
+                            expected.clone()
+                        } else {
+                            substitute_type(expected, &subst)
+                        };
+                        if !types_compatible(&concrete, actual) {
                             self.diags.push(Diagnostic::error(
                                 "E0002",
-                                format!("type mismatch: expected `{expected}`, found `{actual}`"),
+                                format!("type mismatch: expected `{concrete}`, found `{actual}`"),
                                 args[idx].span(),
                             ));
                         }
                     }
-                    sig.ret
+                    if sig.type_params.is_empty() {
+                        sig.ret
+                    } else {
+                        substitute_type(&sig.ret, &subst)
+                    }
                 }
             },
             Expr::Field { base, name, .. } => {

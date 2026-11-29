@@ -1,0 +1,32 @@
+struct Box<T> {
+    value: T,
+}
+
+fn id<T>(x: T): T {
+    x
+}
+
+fn first<A, B>(a: A, b: B): A {
+    a
+}
+
+fn unbox<T>(b: Box<T>): T {
+    b.value
+}
+
+#[test]
+fn test_generic_functions() {
+    assert(id(42) == 42)
+    assert(id("ok") == "ok")
+    assert(first(7, "ignored") == 7)
+    let b = Box { value: 99 }
+    assert(unbox(b) == 99)
+}
+
+fn main() {
+    print(id(42))
+    print(id("hello"))
+    print(first(7, "ignored"))
+    let b = Box { value: 99 }
+    print(unbox(b))
+}

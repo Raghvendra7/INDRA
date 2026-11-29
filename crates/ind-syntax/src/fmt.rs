@@ -35,7 +35,9 @@ fn format_fn(out: &mut String, f: &FnDef) {
     if f.is_test {
         out.push_str("#[test]\n");
     }
-    let _ = write!(out, "fn {}(", f.name);
+    let _ = write!(out, "fn {}", f.name);
+    format_type_params(out, &f.type_params);
+    out.push('(');
     for (i, p) in f.params.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
