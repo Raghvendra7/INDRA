@@ -818,6 +818,7 @@ impl Parser {
             }
             TokenKind::If => self.parse_if(),
             TokenKind::Match => self.parse_match(),
+            TokenKind::Pipe => self.parse_lambda(),
             TokenKind::Int(v) => {
                 let s = self.advance().span;
                 Ok(Expr::Int(v, s))
@@ -891,6 +892,38 @@ impl Parser {
                 self.peek().span,
             )),
         }
+    }
+
+    fn parse_lambda(&mut self) -> Result<Expr, SyntaxError> {
+        let start = self.expect(TokenKind::Pipe, "`|`")?.span;
+        let mut params = Vec::new();
+        self.skip_newlines();
+        while *self.peek_kind() != TokenKind::Pipe {
+            let (pname, pspan) = self.expect_ident("parameter name")?;
+            self.expect(TokenKind::Colon, "`:`")?;
+            let ty = self.parse_type()?;
+            params.push(Param {
+                name: pname,
+                ty,
+                default: None,
+                span: pspan,
+            });
+            self.skip_newlines();
+            if *self.peek_kind() == TokenKind::Comma {
+                self.advance();
+                self.skip_newlines();
+            } else {
+                break;
+            }
+        }
+        self.expect(TokenKind::Pipe, "`|`")?;
+        let body = self.parse_expr(true)?;
+        let span = start.merge(body.span());
+        Ok(Expr::Lambda {
+            params,
+            body: Box::new(body),
+            span,
+        })
     }
 
     fn parse_if(&mut self) -> Result<Expr, SyntaxError> {

@@ -1,0 +1,17 @@
+#[test]
+fn test_map_filter() {
+    let xs = [1, 2, 3, 4, 5]
+    let doubled = xs.map(|x: Int| x * 2)
+    let big = doubled.filter(|x: Int| x > 4)
+    assert(big.len() == 3)
+    assert(big[0] == 6)
+    assert(big[2] == 10)
+}
+
+fn main() {
+    let xs = [1, 2, 3, 4, 5]
+    let res = xs.map(|x: Int| x * 2).filter(|x: Int| x > 4)
+    for v of res {
+        print(v)
+    }
+}

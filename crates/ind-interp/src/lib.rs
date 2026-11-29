@@ -760,6 +760,7 @@ impl Interpreter {
                 }
                 Err(RuntimeError::panic("non-exhaustive match at runtime"))
             }
+            Expr::Lambda { .. } => Err(RuntimeError::err("lambdas require MIR interpreter")),
         }
     }
 

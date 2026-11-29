@@ -165,7 +165,8 @@ impl Codegen {
             Type::Unknown
             | Type::GenericStruct(_, _)
             | Type::GenericEnum(_, _)
-            | Type::Param(_) => "int64_t".to_string(),
+            | Type::Param(_)
+            | Type::Fn(_, _) => "int64_t".to_string(),
         }
     }
 
@@ -707,6 +708,7 @@ impl Codegen {
             Expr::Match {
                 scrutinee, arms, ..
             } => self.emit_match(out, scrutinee, arms, expected, indent),
+            Expr::Lambda { .. } => Err("lambdas require MIR backend".to_string()),
         }
     }
 
@@ -1091,9 +1093,11 @@ fn mangle_type(ty: &Type) -> String {
         Type::Option(t) => format!("IndOpt_{}", mangle_type(t)),
         Type::Result(ok, err) => format!("IndRes_{}_{}", mangle_type(ok), mangle_type(err)),
         Type::Struct(n) | Type::Enum(n) => n.clone(),
-        Type::Unknown | Type::GenericStruct(_, _) | Type::GenericEnum(_, _) | Type::Param(_) => {
-            "Unknown".to_string()
-        }
+        Type::Unknown
+        | Type::GenericStruct(_, _)
+        | Type::GenericEnum(_, _)
+        | Type::Param(_)
+        | Type::Fn(_, _) => "Unknown".to_string(),
     }
 }
 

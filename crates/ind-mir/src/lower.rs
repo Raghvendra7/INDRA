@@ -1233,6 +1233,7 @@ impl<'a> FnLowerer<'a> {
             Expr::Match {
                 scrutinee, arms, ..
             } => self.lower_match(scrutinee, arms, expected),
+            Expr::Lambda { .. } => Err("lambdas must be passed to `map` or `filter`".to_string()),
         }
     }
 
@@ -1565,6 +1566,182 @@ impl<'a> FnLowerer<'a> {
                             item: item_op,
                         });
                         Ok((Operand::Unit, Type::Unit))
+                    }
+                    (Type::List(inner), "map") => {
+                        let Expr::Lambda { params, body, .. } = &args[0] else {
+                            return Err("`map` expects a lambda `|x: T| ...`".to_string());
+                        };
+                        let param_name = params
+                            .first()
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "_".to_string());
+                        let len_id =
+                            self.assign_to_new_local(Rvalue::ListLen(b_op.clone()), Type::Int);
+                        let idx_id = self.alloc_local(None, Type::Int);
+                        self.push_stmt(MirStmt::Assign(idx_id, Rvalue::Use(Operand::Int(0))));
+                        let out_id = self.alloc_local(None, Type::List(inner.clone()));
+                        let init_bb = self.current_bb;
+                        let init_stmt_idx = self.blocks[init_bb.0].stmts.len();
+                        self.push_stmt(MirStmt::Assign(
+                            out_id,
+                            Rvalue::ListNew {
+                                elem_ty: (*inner).clone(),
+                                items: Vec::new(),
+                            },
+                        ));
+                        if let Some(rc_top) = self.rc_scopes.last_mut() {
+                            rc_top.push(out_id);
+                        }
+                        let head_bb = self.new_block();
+                        let body_bb = self.new_block();
+                        let exit_bb = self.new_block();
+                        self.terminate(Terminator::Goto(head_bb));
+
+                        self.switch_to(head_bb);
+                        let cond_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Lt,
+                                left: Operand::Copy(idx_id),
+                                right: Operand::Copy(len_id),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Copy(cond_id),
+                            then_bb: body_bb,
+                            else_bb: exit_bb,
+                        });
+
+                        self.switch_to(body_bb);
+                        self.push_scope();
+                        let item_id = self.assign_to_new_local(
+                            Rvalue::ListIndex {
+                                base: b_op,
+                                index: Operand::Copy(idx_id),
+                            },
+                            (*inner).clone(),
+                        );
+                        self.define_var(param_name, item_id, (*inner).clone(), false);
+                        let (mapped_op, mapped_ty) = self.lower_expr(body, None)?;
+                        let out_list_ty = Type::List(Box::new(mapped_ty.clone()));
+                        self.locals[out_id.0].ty = out_list_ty.clone();
+                        self.blocks[init_bb.0].stmts[init_stmt_idx] = MirStmt::Assign(
+                            out_id,
+                            Rvalue::ListNew {
+                                elem_ty: mapped_ty,
+                                items: Vec::new(),
+                            },
+                        );
+                        self.push_stmt(MirStmt::ListPush {
+                            list: Operand::Copy(out_id),
+                            item: mapped_op,
+                        });
+                        self.pop_scope()?;
+                        let next_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: Operand::Copy(idx_id),
+                                right: Operand::Int(1),
+                                ty: Type::Int,
+                            },
+                            Type::Int,
+                        );
+                        self.push_stmt(MirStmt::Assign(
+                            idx_id,
+                            Rvalue::Use(Operand::Copy(next_id)),
+                        ));
+                        self.terminate(Terminator::Goto(head_bb));
+
+                        self.switch_to(exit_bb);
+                        Ok((Operand::Copy(out_id), out_list_ty))
+                    }
+                    (Type::List(inner), "filter") => {
+                        let Expr::Lambda { params, body, .. } = &args[0] else {
+                            return Err("`filter` expects a lambda `|x: T| ...`".to_string());
+                        };
+                        let param_name = params
+                            .first()
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "_".to_string());
+                        let len_id =
+                            self.assign_to_new_local(Rvalue::ListLen(b_op.clone()), Type::Int);
+                        let idx_id = self.alloc_local(None, Type::Int);
+                        self.push_stmt(MirStmt::Assign(idx_id, Rvalue::Use(Operand::Int(0))));
+                        let out_list_ty = Type::List(inner.clone());
+                        let out_id = self.assign_to_new_local(
+                            Rvalue::ListNew {
+                                elem_ty: (*inner).clone(),
+                                items: Vec::new(),
+                            },
+                            out_list_ty.clone(),
+                        );
+                        let head_bb = self.new_block();
+                        let body_bb = self.new_block();
+                        let push_bb = self.new_block();
+                        let step_bb = self.new_block();
+                        let exit_bb = self.new_block();
+                        self.terminate(Terminator::Goto(head_bb));
+
+                        self.switch_to(head_bb);
+                        let cond_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Lt,
+                                left: Operand::Copy(idx_id),
+                                right: Operand::Copy(len_id),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Copy(cond_id),
+                            then_bb: body_bb,
+                            else_bb: exit_bb,
+                        });
+
+                        self.switch_to(body_bb);
+                        self.push_scope();
+                        let item_id = self.assign_to_new_local(
+                            Rvalue::ListIndex {
+                                base: b_op,
+                                index: Operand::Copy(idx_id),
+                            },
+                            (*inner).clone(),
+                        );
+                        self.define_var(param_name, item_id, (*inner).clone(), false);
+                        let (pred_op, _) = self.lower_expr(body, Some(&Type::Bool))?;
+                        self.pop_scope()?;
+                        self.terminate(Terminator::Branch {
+                            cond: pred_op,
+                            then_bb: push_bb,
+                            else_bb: step_bb,
+                        });
+
+                        self.switch_to(push_bb);
+                        self.push_stmt(MirStmt::ListPush {
+                            list: Operand::Copy(out_id),
+                            item: Operand::Copy(item_id),
+                        });
+                        self.terminate(Terminator::Goto(step_bb));
+
+                        self.switch_to(step_bb);
+                        let next_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: Operand::Copy(idx_id),
+                                right: Operand::Int(1),
+                                ty: Type::Int,
+                            },
+                            Type::Int,
+                        );
+                        self.push_stmt(MirStmt::Assign(
+                            idx_id,
+                            Rvalue::Use(Operand::Copy(next_id)),
+                        ));
+                        self.terminate(Terminator::Goto(head_bb));
+
+                        self.switch_to(exit_bb);
+                        Ok((Operand::Copy(out_id), out_list_ty))
                     }
                     (Type::Struct(tname), _) | (Type::Enum(tname), _) => {
                         let Some((mangled, param_tys, ret_ty)) = self
@@ -1906,7 +2083,7 @@ fn mangle_type_arg(ty: &Type) -> String {
         Type::Result(o, e) => format!("Result_{}_{}", mangle_type_arg(o), mangle_type_arg(e)),
         Type::Struct(n) | Type::Enum(n) | Type::Param(n) => n.clone(),
         Type::GenericStruct(n, a) | Type::GenericEnum(n, a) => mangle_inst(n, a),
-        Type::Unknown => "Unknown".to_string(),
+        Type::Unknown | Type::Fn(_, _) => "Unknown".to_string(),
     }
 }
 

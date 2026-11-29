@@ -427,6 +427,18 @@ fn format_expr(out: &mut String, expr: &Expr, indent: usize) {
             push_indent(out, indent);
             out.push('}');
         }
+        Expr::Lambda { params, body, .. } => {
+            out.push('|');
+            for (i, p) in params.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{}: ", p.name);
+                format_type(out, &p.ty);
+            }
+            out.push_str("| ");
+            format_expr(out, body, indent);
+        }
     }
 }
 

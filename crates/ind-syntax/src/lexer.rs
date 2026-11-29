@@ -53,6 +53,7 @@ pub enum TokenKind {
     Dot,
     DotDot,
     FatArrow,
+    Pipe,
     PipeGt,
     Hash,
     Question,
@@ -553,6 +554,7 @@ impl<'a> Lexer<'a> {
                 self.advance();
                 TokenKind::PipeGt
             }
+            '|' => TokenKind::Pipe,
             other => {
                 let end = self.current_pos();
                 return Err(SyntaxError::new(

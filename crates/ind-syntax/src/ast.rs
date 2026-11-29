@@ -222,6 +222,11 @@ pub enum Expr {
         arms: Vec<MatchArm>,
         span: Span,
     },
+    Lambda {
+        params: Vec<Param>,
+        body: Box<Expr>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -241,7 +246,8 @@ impl Expr {
             | Expr::Try { span: s, .. }
             | Expr::If { span: s, .. }
             | Expr::StructLit { span: s, .. }
-            | Expr::Match { span: s, .. } => *s,
+            | Expr::Match { span: s, .. }
+            | Expr::Lambda { span: s, .. } => *s,
             Expr::Block(b) => b.span,
         }
     }

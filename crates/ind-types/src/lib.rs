@@ -25,6 +25,7 @@ pub enum Type {
     GenericStruct(String, Vec<Type>),
     GenericEnum(String, Vec<Type>),
     Param(String),
+    Fn(Vec<Type>, Box<Type>),
     Unknown,
 }
 
@@ -43,6 +44,10 @@ impl fmt::Display for Type {
             Type::GenericStruct(n, args) | Type::GenericEnum(n, args) => {
                 let s: Vec<String> = args.iter().map(|a| a.to_string()).collect();
                 write!(f, "{n}<{}>", s.join(", "))
+            }
+            Type::Fn(ps, ret) => {
+                let s: Vec<String> = ps.iter().map(|p| p.to_string()).collect();
+                write!(f, "fn({}): {ret}", s.join(", "))
             }
             Type::Unknown => write!(f, "_"),
         }
@@ -900,6 +905,18 @@ impl Checker {
                 }
                 result_ty
             }
+            Expr::Lambda { params, body, .. } => {
+                self.push_scope();
+                let mut ptys = Vec::with_capacity(params.len());
+                for p in params {
+                    let t = self.resolve_type(&p.ty);
+                    self.define(p.name.clone(), t.clone(), false);
+                    ptys.push(t);
+                }
+                let bty = self.check_expr(body);
+                self.pop_scope();
+                Type::Fn(ptys, Box::new(bty))
+            }
         }
     }
 
@@ -1083,6 +1100,11 @@ impl Checker {
                         }
                         Type::Unit
                     }
+                    (Type::List(_), "map") => match arg_tys.first() {
+                        Some(Type::Fn(_, ret)) => Type::List(ret.clone()),
+                        _ => Type::List(Box::new(Type::Unknown)),
+                    },
+                    (Type::List(inner), "filter") => Type::List(inner),
                     (Type::Unknown, _) => Type::Unknown,
                     (Type::Struct(ref tname), _) | (Type::Enum(ref tname), _) => {
                         if let Some(sig) = self.methods.get(&(tname.clone(), name.clone())).cloned()

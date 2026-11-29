@@ -59,7 +59,8 @@ impl<'a> MirCodegen<'a> {
             Type::Unknown
             | Type::GenericStruct(_, _)
             | Type::GenericEnum(_, _)
-            | Type::Param(_) => "int64_t".to_string(),
+            | Type::Param(_)
+            | Type::Fn(_, _) => "int64_t".to_string(),
         }
     }
 
