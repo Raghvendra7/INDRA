@@ -1,3 +1,30 @@
+# Build artifacts
 target/
+a.out
 *.o
+*.exe
 *.out.tmp
+*.c.tmp
+
+# Local gate & checkpoint state
+.last_conformance
+.passcount
+
+# macOS / OS files
+.DS_Store
+**/.DS_Store
+
+# IDE & editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Environment & secrets
+.env
+.env.*
