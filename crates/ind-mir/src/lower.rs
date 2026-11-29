@@ -590,6 +590,40 @@ impl<'a> FnLowerer<'a> {
                 self.push_stmt(MirStmt::Assign(id, Rvalue::Use(op)));
                 self.define_var(name.clone(), id, final_ty, true);
             }
+            Stmt::LetStruct {
+                struct_name,
+                fields,
+                value,
+                ..
+            } => {
+                let (val_op, _) = self.lower_expr(value, None)?;
+                if self.terminated {
+                    return Ok(());
+                }
+                let sfields = self
+                    .prog
+                    .structs
+                    .borrow()
+                    .get(struct_name)
+                    .cloned()
+                    .unwrap_or_default();
+                for fname in fields {
+                    let fty = sfields
+                        .iter()
+                        .find(|(n, _)| n == fname)
+                        .map(|(_, t)| t.clone())
+                        .unwrap_or(Type::Unknown);
+                    let id = self.assign_to_new_local(
+                        Rvalue::Field {
+                            base: val_op.clone(),
+                            struct_name: struct_name.clone(),
+                            field: fname.clone(),
+                        },
+                        fty.clone(),
+                    );
+                    self.define_var(fname.clone(), id, fty, false);
+                }
+            }
             Stmt::Assign { name, value, .. } => {
                 let (id, ty) = self
                     .lookup_var(name)

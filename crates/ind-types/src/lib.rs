@@ -415,6 +415,34 @@ impl Checker {
                 };
                 self.define(name.clone(), final_ty, *mutable);
             }
+            Stmt::LetStruct {
+                struct_name,
+                fields,
+                value,
+                span,
+            } => {
+                let val_ty = self.check_expr(value);
+                let expected = Type::Struct(struct_name.clone());
+                if !types_compatible(&expected, &val_ty) {
+                    self.diags.push(Diagnostic::error(
+                        "E0002",
+                        format!("type mismatch: expected `{expected}`, found `{val_ty}`"),
+                        value.span(),
+                    ));
+                }
+                let def_fields = self.structs.get(struct_name).cloned().unwrap_or_default();
+                for fname in fields {
+                    let fty = def_fields.get(fname).cloned().unwrap_or_else(|| {
+                        self.diags.push(Diagnostic::error(
+                            "E0001",
+                            format!("unknown field `{fname}` on struct `{struct_name}`"),
+                            *span,
+                        ));
+                        Type::Unknown
+                    });
+                    self.define(fname.clone(), fty, false);
+                }
+            }
             Stmt::Assign {
                 name,
                 name_span,

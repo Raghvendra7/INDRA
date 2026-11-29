@@ -123,6 +123,12 @@ pub enum Stmt {
         value: Expr,
         span: Span,
     },
+    LetStruct {
+        struct_name: String,
+        fields: Vec<String>,
+        value: Expr,
+        span: Span,
+    },
     Assign {
         name: String,
         name_span: Span,

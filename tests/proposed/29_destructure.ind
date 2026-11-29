@@ -1,0 +1,21 @@
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+fn make_point(x: Int, y: Int): Point {
+    Point { x: x, y: y }
+}
+
+#[test]
+fn test_destructure() {
+    let Point { x, y } = make_point(10, 25)
+    assert(x + y == 35)
+}
+
+fn main() {
+    let Point { x, y } = make_point(10, 25)
+    print(x)
+    print(y)
+    print(x + y)
+}

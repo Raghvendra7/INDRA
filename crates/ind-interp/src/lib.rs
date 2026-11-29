@@ -248,6 +248,7 @@ impl Interpreter {
                 env.define(name.clone(), v, *mutable);
                 Ok(Flow::None)
             }
+            Stmt::LetStruct { .. } => Ok(Flow::None),
             Stmt::Assign { name, value, .. } => {
                 let (v, flow) = self.eval_expr(value, env)?;
                 if !matches!(flow, Flow::None) {

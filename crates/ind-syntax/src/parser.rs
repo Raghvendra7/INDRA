@@ -512,7 +512,33 @@ impl Parser {
         } else {
             false
         };
-        let (name, name_span) = self.expect_ident("variable name")?;
+        let (name, name_span) = self.expect_ident("variable or struct name")?;
+        if !mutable && *self.peek_kind() == TokenKind::LBrace {
+            self.advance();
+            let mut fields = Vec::new();
+            self.skip_newlines();
+            while *self.peek_kind() != TokenKind::RBrace {
+                let (fname, _) = self.expect_ident("field name")?;
+                fields.push(fname);
+                self.skip_newlines();
+                if *self.peek_kind() == TokenKind::Comma {
+                    self.advance();
+                    self.skip_newlines();
+                } else {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RBrace, "`}`")?;
+            self.expect(TokenKind::Eq, "`=`")?;
+            let value = self.parse_expr(true)?;
+            let span = start.merge(value.span());
+            return Ok(Stmt::LetStruct {
+                struct_name: name,
+                fields,
+                value,
+                span,
+            });
+        }
         let ty = if *self.peek_kind() == TokenKind::Colon {
             self.advance();
             Some(self.parse_type()?)

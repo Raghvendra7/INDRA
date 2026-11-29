@@ -217,6 +217,15 @@ fn format_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
             out.push_str(" = ");
             format_expr(out, value, indent);
         }
+        Stmt::LetStruct {
+            struct_name,
+            fields,
+            value,
+            ..
+        } => {
+            let _ = write!(out, "let {struct_name} {{ {} }} = ", fields.join(", "));
+            format_expr(out, value, indent);
+        }
         Stmt::Assign { name, value, .. } => {
             let _ = write!(out, "{name} = ");
             format_expr(out, value, indent);

@@ -368,7 +368,7 @@ impl Codegen {
             Stmt::Continue(_) => {
                 let _ = writeln!(out, "{indent}continue;");
             }
-            Stmt::Defer(_) => {}
+            Stmt::Defer(_) | Stmt::LetStruct { .. } => {}
             Stmt::While { cond, body, .. } => {
                 let _ = writeln!(out, "{indent}while (1) {{");
                 let inner_indent = format!("{indent}    ");
