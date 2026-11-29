@@ -174,7 +174,11 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 '"' => {
-                    tokens.push(self.lex_string()?);
+                    if self.peek_next() == Some('"') && self.chars.get(self.pos + 2) == Some(&'"') {
+                        tokens.push(self.lex_multiline_string()?);
+                    } else {
+                        tokens.push(self.lex_string()?);
+                    }
                 }
                 c if c.is_ascii_digit() => {
                     tokens.push(self.lex_number()?);
@@ -284,6 +288,95 @@ impl<'a> Lexer<'a> {
                 kind: TokenKind::Int(val),
                 span,
             })
+        }
+    }
+
+    fn lex_multiline_string(&mut self) -> Result<Token, SyntaxError> {
+        let start = self.current_pos();
+        self.advance();
+        self.advance();
+        self.advance();
+        if self.peek() == Some('\r') {
+            self.advance();
+        }
+        if self.peek() == Some('\n') {
+            self.advance();
+        }
+        let mut parts = Vec::new();
+        let mut buf = String::new();
+        loop {
+            if self.peek() == Some('"')
+                && self.peek_next() == Some('"')
+                && self.chars.get(self.pos + 2) == Some(&'"')
+            {
+                self.advance();
+                self.advance();
+                self.advance();
+                if !buf.is_empty() || parts.is_empty() {
+                    parts.push(StringPart::Text(buf));
+                }
+                let end = self.current_pos();
+                return Ok(Token {
+                    kind: TokenKind::String(parts),
+                    span: Span::new(start, end),
+                });
+            }
+            let Some(ch) = self.advance() else {
+                return Err(SyntaxError::new(
+                    "unterminated multi-line string literal",
+                    Span::new(start, self.current_pos()),
+                ));
+            };
+            match ch {
+                '{' => {
+                    if self.peek() == Some('{') {
+                        self.advance();
+                        buf.push('{');
+                    } else {
+                        if !buf.is_empty() {
+                            parts.push(StringPart::Text(std::mem::take(&mut buf)));
+                        }
+                        let expr_start = self.current_pos();
+                        let mut depth = 1usize;
+                        let mut expr_src = String::new();
+                        while depth > 0 {
+                            let Some(ec) = self.advance() else {
+                                return Err(SyntaxError::new(
+                                    "unterminated string interpolation",
+                                    Span::new(expr_start, self.current_pos()),
+                                ));
+                            };
+                            if ec == '{' {
+                                depth += 1;
+                                expr_src.push(ec);
+                            } else if ec == '}' {
+                                depth -= 1;
+                                if depth > 0 {
+                                    expr_src.push(ec);
+                                }
+                            } else {
+                                expr_src.push(ec);
+                            }
+                        }
+                        parts.push(StringPart::Expr {
+                            src: expr_src,
+                            start: expr_start,
+                        });
+                    }
+                }
+                '}' => {
+                    if self.peek() == Some('}') {
+                        self.advance();
+                        buf.push('}');
+                    } else {
+                        return Err(SyntaxError::new(
+                            "unmatched `}` in string literal",
+                            Span::new(start, self.current_pos()),
+                        ));
+                    }
+                }
+                other => buf.push(other),
+            }
         }
     }
 

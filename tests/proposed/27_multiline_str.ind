@@ -1,0 +1,18 @@
+/// Formats a greeting card.
+//@ intent: Return a two-line greeting with the given name.
+fn card(name: String): String {
+    """
+hello, {name}
+welcome to IND-RA"""
+}
+
+#[test]
+fn test_multiline() {
+    let c = card("world")
+    assert(c.contains("hello, world"))
+    assert(c.contains("welcome to IND-RA"))
+}
+
+fn main() {
+    print(card("IND-RA"))
+}

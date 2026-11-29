@@ -81,6 +81,16 @@ fn main() {
             };
             cmd_fmt(path, check_only);
         }
+        "doc" => {
+            if let Some(path) = args.get(1) {
+                cmd_doc(path);
+            } else if let Some(entry) = default_project_entry() {
+                cmd_doc(&entry);
+            } else {
+                eprintln!("usage: indra doc <file.ind>");
+                process::exit(2);
+            }
+        }
         "test" => {
             if let Some(path) = args.get(1) {
                 cmd_test(path);
@@ -271,6 +281,32 @@ fn cmd_test(path: &str) {
     println!("{passed} passed; {failed} failed");
     if failed > 0 {
         process::exit(1);
+    }
+}
+
+fn cmd_doc(path: &str) {
+    let src = read_source(path);
+    let mut docs: Vec<String> = Vec::new();
+    println!("# Documentation for `{path}`\n");
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("///") {
+            docs.push(rest.trim().to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("//@") {
+            docs.push(format!("*{}*", rest.trim()));
+        } else if trimmed.starts_with("fn ")
+            || trimmed.starts_with("struct ")
+            || trimmed.starts_with("enum ")
+        {
+            let sig = trimmed.trim_end_matches('{').trim();
+            println!("## `{sig}`\n");
+            for d in docs.drain(..) {
+                println!("{d}");
+            }
+            println!();
+        } else if !trimmed.is_empty() && !trimmed.starts_with("#[") {
+            docs.clear();
+        }
     }
 }
 
