@@ -1,0 +1,20 @@
+fn area(w: Float, h: Float): Float {
+    w * h
+}
+
+#[test]
+fn test_float_ops() {
+    assert(1.5 + 2.0 == 3.5)
+    assert(7.0 / 2.0 == 3.5)
+    assert(3.5 > 2.0)
+    assert(-1.5 < 0.0)
+}
+
+fn main() {
+    let a = 1.5
+    let b = 2.5
+    print(a + b)
+    print(7.0 / 2.0)
+    print(area(1.5, 3.0))
+    print(a < b)
+}
