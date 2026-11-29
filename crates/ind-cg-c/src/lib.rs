@@ -1,5 +1,8 @@
 //! C11 code generator for IND-RA Core 0.
 
+pub mod mir;
+pub use mir::emit_c_mir;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 

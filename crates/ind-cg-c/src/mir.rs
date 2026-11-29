@@ -1,0 +1,571 @@
+//! MIR-to-C11 code generator with reference counting for IND-RA Core 0.
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+use ind_mir::{
+    is_refcounted, BasicBlock, LocalId, MirFn, MirProgram, MirStmt, MirStrPart, Operand, Rvalue,
+    Terminator,
+};
+use ind_syntax::ast::{BinaryOp, UnaryOp};
+use ind_types::Type;
+
+use crate::{c_fn_name, escape_c_str, mangle_type, C_RUNTIME};
+
+pub fn emit_c_mir(program: &MirProgram) -> Result<String, String> {
+    let mut cg = MirCodegen {
+        program,
+        option_types: BTreeMap::new(),
+        result_types: BTreeMap::new(),
+    };
+    cg.generate()
+}
+
+struct MirCodegen<'a> {
+    program: &'a MirProgram,
+    option_types: BTreeMap<String, Type>,
+    result_types: BTreeMap<String, (Type, Type)>,
+}
+
+impl<'a> MirCodegen<'a> {
+    fn register_type(&mut self, ty: &Type) {
+        match ty {
+            Type::Option(inner) => {
+                self.register_type(inner);
+                self.option_types.insert(mangle_type(ty), (**inner).clone());
+            }
+            Type::Result(ok, err) => {
+                self.register_type(ok);
+                self.register_type(err);
+                self.result_types
+                    .insert(mangle_type(ty), ((**ok).clone(), (**err).clone()));
+            }
+            Type::List(inner) => self.register_type(inner),
+            _ => {}
+        }
+    }
+
+    fn c_type(&self, ty: &Type) -> String {
+        match ty {
+            Type::Int => "int64_t".to_string(),
+            Type::Float => "double".to_string(),
+            Type::Bool => "bool".to_string(),
+            Type::String => "IndStr".to_string(),
+            Type::Unit => "void".to_string(),
+            Type::List(_) => "IndList".to_string(),
+            Type::Option(_) | Type::Result(_, _) => mangle_type(ty),
+            Type::Struct(n) => format!("IndStruct_{n}"),
+            Type::Enum(n) => format!("IndEnum_{n}"),
+            Type::Unknown => "int64_t".to_string(),
+        }
+    }
+
+    fn c_field_type(&self, ty: &Type) -> String {
+        match ty {
+            Type::Unit => "int".to_string(),
+            _ => self.c_type(ty),
+        }
+    }
+
+    fn generate(&mut self) -> Result<String, String> {
+        let mut out = String::new();
+        out.push_str(C_RUNTIME);
+        out.push_str(RC_RUNTIME);
+
+        for fields in self.program.structs.values() {
+            for (_, ty) in fields {
+                self.register_type(ty);
+            }
+        }
+        for variants in self.program.enums.values() {
+            for (_, ps) in variants {
+                for ty in ps {
+                    self.register_type(ty);
+                }
+            }
+        }
+        for f in &self.program.functions {
+            for (_, ty) in &f.params {
+                self.register_type(ty);
+            }
+            self.register_type(&f.ret);
+            for l in &f.locals {
+                self.register_type(&l.ty);
+            }
+        }
+
+        for (sname, fields) in &self.program.structs {
+            let _ = writeln!(out, "typedef struct {{");
+            for (fname, fty) in fields {
+                let _ = writeln!(out, "    {} {fname};", self.c_field_type(fty));
+            }
+            let _ = writeln!(out, "}} IndStruct_{sname};");
+        }
+
+        for (ename, variants) in &self.program.enums {
+            let _ = writeln!(out, "typedef struct {{");
+            let _ = writeln!(out, "    int tag;");
+            if variants.iter().any(|(_, ps)| !ps.is_empty()) {
+                let _ = writeln!(out, "    union {{");
+                for (vname, ps) in variants {
+                    if !ps.is_empty() {
+                        let _ = writeln!(out, "        struct {{");
+                        for (i, pty) in ps.iter().enumerate() {
+                            let _ = writeln!(out, "            {} f{i};", self.c_field_type(pty));
+                        }
+                        let _ = writeln!(out, "        }} {vname};");
+                    }
+                }
+                let _ = writeln!(out, "    }} data;");
+            }
+            let _ = writeln!(out, "}} IndEnum_{ename};");
+        }
+
+        let opts: Vec<_> = self
+            .option_types
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (mangled, inner) in opts {
+            let _ = writeln!(
+                out,
+                "typedef struct {{ int tag; {} val; }} {mangled};",
+                self.c_field_type(&inner)
+            );
+        }
+        let ress: Vec<_> = self
+            .result_types
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (mangled, (ok, err)) in ress {
+            let _ = writeln!(
+                out,
+                "typedef struct {{ int tag; {} ok; {} err; }} {mangled};",
+                self.c_field_type(&ok),
+                self.c_field_type(&err)
+            );
+        }
+
+        for f in &self.program.functions {
+            let cname = c_fn_name(&f.name);
+            let ret_str = self.c_type(&f.ret);
+            let params_str = if f.params.is_empty() {
+                "void".to_string()
+            } else {
+                f.params
+                    .iter()
+                    .map(|(id, t)| format!("{} {}", self.c_type(t), local_name(*id)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let _ = writeln!(out, "static {ret_str} {cname}({params_str});");
+        }
+        out.push('\n');
+
+        for f in &self.program.functions {
+            self.emit_fn(&mut out, f)?;
+        }
+
+        out.push_str(
+            "int main(int argc, char** argv) {\n    g_argc = argc;\n    g_argv = argv;\n    ind_fn_main();\n    return 0;\n}\n",
+        );
+        Ok(out)
+    }
+
+    fn emit_fn(&self, out: &mut String, f: &MirFn) -> Result<(), String> {
+        let cname = c_fn_name(&f.name);
+        let ret_str = self.c_type(&f.ret);
+        let params_str = if f.params.is_empty() {
+            "void".to_string()
+        } else {
+            f.params
+                .iter()
+                .map(|(id, t)| format!("{} {}", self.c_type(t), local_name(*id)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(out, "static {ret_str} {cname}({params_str}) {{");
+
+        let param_ids: Vec<LocalId> = f.params.iter().map(|(id, _)| *id).collect();
+        for local in &f.locals {
+            if param_ids.contains(&local.id) || local.ty == Type::Unit {
+                continue;
+            }
+            let cty = self.c_type(&local.ty);
+            let lname = local_name(local.id);
+            if is_refcounted(&local.ty) {
+                let _ = writeln!(out, "    {cty} {lname} = NULL;");
+            } else {
+                let _ = writeln!(out, "    {cty} {lname};");
+            }
+        }
+
+        for bb in &f.blocks {
+            self.emit_block(out, f, bb)?;
+        }
+        let _ = writeln!(out, "}}\n");
+        Ok(())
+    }
+
+    fn emit_block(&self, out: &mut String, f: &MirFn, bb: &BasicBlock) -> Result<(), String> {
+        let _ = writeln!(out, "bb_{}:;", bb.id.0);
+        for stmt in &bb.stmts {
+            self.emit_stmt(out, f, stmt)?;
+        }
+        match &bb.term {
+            Terminator::Goto(next) => {
+                let _ = writeln!(out, "    goto bb_{};", next.0);
+            }
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                let c_str = emit_op(cond);
+                let _ = writeln!(
+                    out,
+                    "    if ({c_str}) goto bb_{}; else goto bb_{};",
+                    then_bb.0, else_bb.0
+                );
+            }
+            Terminator::Return(op) => {
+                if let Some(o) = op {
+                    if f.ret == Type::Unit {
+                        let _ = writeln!(out, "    return;");
+                    } else {
+                        let _ = writeln!(out, "    return {};", emit_op(o));
+                    }
+                } else {
+                    let _ = writeln!(out, "    return;");
+                }
+            }
+            Terminator::Unreachable => {
+                let _ = writeln!(out, "    ind_panic(\"unreachable\");");
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_stmt(&self, out: &mut String, f: &MirFn, stmt: &MirStmt) -> Result<(), String> {
+        match stmt {
+            MirStmt::Assign(id, Rvalue::ListNew { elem_ty, items }) => {
+                let lname = local_name(*id);
+                let ecty = self.c_type(elem_ty);
+                let _ = writeln!(out, "    {lname} = ind_list_new(sizeof({ecty}));");
+                for item in items {
+                    let _ = writeln!(
+                        out,
+                        "    {{ {ecty} _it = {}; ind_list_push({lname}, &_it); }}",
+                        emit_op(item)
+                    );
+                }
+            }
+            MirStmt::Assign(id, rval) => {
+                let lname = local_name(*id);
+                let lty = &f.locals[id.0].ty;
+                if *lty == Type::Unit {
+                    return Ok(());
+                }
+                let rhs = self.emit_rvalue(out, f, rval, lty)?;
+                let _ = writeln!(out, "    {lname} = {rhs};");
+            }
+            MirStmt::Call { dst, callee, args } => match callee.as_str() {
+                "args" => {
+                    if let Some(d) = dst {
+                        let _ = writeln!(out, "    {} = ind_args();", local_name(*d));
+                    }
+                }
+                "read_stdin" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let _ = writeln!(out, "    {{ IndStr _err = NULL; IndStr _ok = ind_read_all_fp(stdin, &_err); if (_ok) {{ {lname}.tag = 0; {lname}.ok = _ok; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
+                    }
+                }
+                "read_file" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let p = emit_op(&args[0]);
+                        let _ = writeln!(out, "    {{ IndStr _err = NULL; IndStr _ok = ind_read_file({p}, &_err); if (_ok) {{ {lname}.tag = 0; {lname}.ok = _ok; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
+                    }
+                }
+                "write_file" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let p = emit_op(&args[0]);
+                        let c = emit_op(&args[1]);
+                        let _ = writeln!(out, "    {{ IndStr _err = NULL; if (ind_write_file({p}, {c}, &_err)) {{ {lname}.tag = 0; {lname}.ok = 0; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
+                    }
+                }
+                _ => {
+                    let arg_strs: Vec<String> = args.iter().map(emit_op).collect();
+                    let call = format!("{}({})", c_fn_name(callee), arg_strs.join(", "));
+                    if let Some(d) = dst {
+                        let _ = writeln!(out, "    {} = {call};", local_name(*d));
+                    } else {
+                        let _ = writeln!(out, "    {call};");
+                    }
+                }
+            },
+            MirStmt::ListPush { list, item } => {
+                let l = emit_op(list);
+                let i = emit_op(item);
+                let _ = writeln!(
+                    out,
+                    "    {{ __typeof__({i}) _item = {i}; ind_list_push({l}, &_item); }}"
+                );
+            }
+            MirStmt::Print(op, ty) => {
+                let s = emit_op(op);
+                match ty {
+                    Type::Int => {
+                        let _ = writeln!(out, "    printf(\"%lld\\n\", (long long){s});");
+                    }
+                    Type::Float => {
+                        let _ = writeln!(out, "    printf(\"%g\\n\", {s});");
+                    }
+                    Type::Bool => {
+                        let _ =
+                            writeln!(out, "    printf(\"%s\\n\", ({s}) ? \"true\" : \"false\");");
+                    }
+                    Type::String => {
+                        let _ = writeln!(out, "    printf(\"%s\\n\", ({s})->data);");
+                    }
+                    _ => return Err(format!("cannot print type `{ty}`")),
+                }
+            }
+            MirStmt::Panic(op) => {
+                let s = emit_op(op);
+                let _ = writeln!(out, "    ind_panic(({s})->data);");
+            }
+            MirStmt::Retain(id) => {
+                let lname = local_name(*id);
+                match &f.locals[id.0].ty {
+                    Type::String => {
+                        let _ = writeln!(out, "    ind_str_retain({lname});");
+                    }
+                    Type::List(_) => {
+                        let _ = writeln!(out, "    ind_list_retain({lname});");
+                    }
+                    _ => {}
+                }
+            }
+            MirStmt::Release(id) => {
+                let lname = local_name(*id);
+                match &f.locals[id.0].ty {
+                    Type::String => {
+                        let _ = writeln!(out, "    ind_str_release({lname});");
+                    }
+                    Type::List(_) => {
+                        let _ = writeln!(out, "    ind_list_release({lname});");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_rvalue(
+        &self,
+        _out: &mut String,
+        _f: &MirFn,
+        rval: &Rvalue,
+        dst_ty: &Type,
+    ) -> Result<String, String> {
+        Ok(match rval {
+            Rvalue::Use(op) => emit_op(op),
+            Rvalue::Unary(op, inner, ty) => {
+                let s = emit_op(inner);
+                match op {
+                    UnaryOp::Neg => {
+                        if *ty == Type::Float {
+                            format!("(-({s}))")
+                        } else {
+                            format!("ind_neg({s})")
+                        }
+                    }
+                    UnaryOp::Not => format!("(!({s}))"),
+                }
+            }
+            Rvalue::Binary {
+                op,
+                left,
+                right,
+                ty,
+            } => {
+                let l = emit_op(left);
+                let r = emit_op(right);
+                match (op, ty) {
+                    (BinaryOp::Add, Type::Int) => format!("ind_add({l}, {r})"),
+                    (BinaryOp::Sub, Type::Int) => format!("ind_sub({l}, {r})"),
+                    (BinaryOp::Mul, Type::Int) => format!("ind_mul({l}, {r})"),
+                    (BinaryOp::Div, Type::Int) => format!("ind_div({l}, {r})"),
+                    (BinaryOp::Rem, Type::Int) => format!("ind_rem({l}, {r})"),
+                    (BinaryOp::Add, Type::String) => format!("ind_str_cat({l}, {r})"),
+                    (BinaryOp::Lt, _) => format!("(({l}) < ({r}))"),
+                    (BinaryOp::LtEq, _) => format!("(({l}) <= ({r}))"),
+                    (BinaryOp::Gt, _) => format!("(({l}) > ({r}))"),
+                    (BinaryOp::GtEq, _) => format!("(({l}) >= ({r}))"),
+                    (BinaryOp::Eq, _) => {
+                        if matches!(left, Operand::Str(_)) {
+                            format!("ind_str_eq({l}, {r})")
+                        } else {
+                            format!("(({l}) == ({r}))")
+                        }
+                    }
+                    (BinaryOp::NotEq, _) => format!("(({l}) != ({r}))"),
+                    _ => format!("(({l}) + ({r}))"),
+                }
+            }
+            Rvalue::StructLit { name, fields } => {
+                let parts: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| format!(".{k} = {}", emit_op(v)))
+                    .collect();
+                format!("((IndStruct_{name}){{ {} }})", parts.join(", "))
+            }
+            Rvalue::Field { base, field, .. } => format!("({}).{field}", emit_op(base)),
+            Rvalue::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+            } => {
+                let tag = self
+                    .program
+                    .enums
+                    .get(enum_name)
+                    .and_then(|vs| vs.iter().position(|(vn, _)| vn == variant))
+                    .unwrap_or(0);
+                if payload.is_empty() {
+                    format!("((IndEnum_{enum_name}){{ .tag = {tag} }})")
+                } else {
+                    let ps: Vec<String> = payload
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| format!(".f{i} = {}", emit_op(p)))
+                        .collect();
+                    format!(
+                        "((IndEnum_{enum_name}){{ .tag = {tag}, .data.{variant} = {{ {} }} }})",
+                        ps.join(", ")
+                    )
+                }
+            }
+            Rvalue::OptionSome(op, opt_ty) => {
+                format!(
+                    "(({}){{ .tag = 1, .val = {} }})",
+                    self.c_type(opt_ty),
+                    emit_op(op)
+                )
+            }
+            Rvalue::OptionNone(opt_ty) => {
+                format!("(({}){{ .tag = 0 }})", self.c_type(opt_ty))
+            }
+            Rvalue::ResultOk { val, res_ty } => {
+                format!(
+                    "(({}){{ .tag = 0, .ok = {} }})",
+                    self.c_type(res_ty),
+                    emit_op(val)
+                )
+            }
+            Rvalue::ResultErr { val, res_ty } => {
+                format!(
+                    "(({}){{ .tag = 1, .err = {} }})",
+                    self.c_type(res_ty),
+                    emit_op(val)
+                )
+            }
+            Rvalue::ListNew { .. } => unreachable!("handled in emit_stmt"),
+            Rvalue::ListIndex { base, index } => {
+                let ecty = self.c_type(dst_ty);
+                format!(
+                    "(*({ecty}*)ind_list_get_ptr({}, {}))",
+                    emit_op(base),
+                    emit_op(index)
+                )
+            }
+            Rvalue::ListLen(base) => format!("((int64_t)({})->len)", emit_op(base)),
+            Rvalue::StringLen(base) => format!("((int64_t)({})->len)", emit_op(base)),
+            Rvalue::StringLines(base) => format!("ind_str_lines({})", emit_op(base)),
+            Rvalue::StringContains { base, sub } => {
+                format!("ind_str_contains({}, {})", emit_op(base), emit_op(sub))
+            }
+            Rvalue::StringInterp(parts) => {
+                if parts.is_empty() {
+                    "ind_str_lit(\"\")".to_string()
+                } else {
+                    let mut acc: Option<String> = None;
+                    for p in parts {
+                        let piece = match p {
+                            MirStrPart::Text(t) => {
+                                format!("ind_str_lit(\"{}\")", escape_c_str(t))
+                            }
+                            MirStrPart::Val(op, ty) => {
+                                let s = emit_op(op);
+                                match ty {
+                                    Type::Int => format!("ind_fmt_int({s})"),
+                                    Type::Float => format!("ind_fmt_float({s})"),
+                                    Type::Bool => format!("ind_fmt_bool({s})"),
+                                    Type::String => s,
+                                    _ => return Err(format!("cannot interpolate `{ty}`")),
+                                }
+                            }
+                        };
+                        acc = Some(match acc {
+                            None => piece,
+                            Some(prev) => format!("ind_str_cat({prev}, {piece})"),
+                        });
+                    }
+                    acc.unwrap_or_else(|| "ind_str_lit(\"\")".to_string())
+                }
+            }
+            Rvalue::EnumTag(base) => format!("((int64_t)({}).tag)", emit_op(base)),
+            Rvalue::VariantPayload {
+                base,
+                variant,
+                index,
+                ..
+            } => format!("({}).data.{variant}.f{index}", emit_op(base)),
+            Rvalue::OptionVal(base) => format!("({}).val", emit_op(base)),
+            Rvalue::ResultOkVal(base) => format!("({}).ok", emit_op(base)),
+            Rvalue::ResultErrVal(base) => format!("({}).err", emit_op(base)),
+        })
+    }
+}
+
+fn local_name(id: LocalId) -> String {
+    format!("_l{}", id.0)
+}
+
+fn emit_op(op: &Operand) -> String {
+    match op {
+        Operand::Copy(id) => local_name(*id),
+        Operand::Int(n) => format!("((int64_t){n}LL)"),
+        Operand::Float(x) => format!("{x:?}"),
+        Operand::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        Operand::Str(s) => format!("ind_str_lit(\"{}\")", escape_c_str(s)),
+        Operand::Unit => "0".to_string(),
+    }
+}
+
+const RC_RUNTIME: &str = r#"
+static void ind_str_retain(IndStr s) {
+    if (s) s->rc++;
+}
+
+static void ind_str_release(IndStr s) {
+    if (s && --s->rc == 0) free(s);
+}
+
+static void ind_list_retain(IndList l) {
+    if (l) l->rc++;
+}
+
+static void ind_list_release(IndList l) {
+    if (l && --l->rc == 0) {
+        free(l->data);
+        free(l);
+    }
+}
+
+"#;

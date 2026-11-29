@@ -1,0 +1,1326 @@
+//! Lowering from IND-RA AST to MIR.
+
+use std::collections::HashMap;
+
+use ind_syntax::ast::*;
+use ind_types::Type;
+
+use crate::ir::*;
+
+pub fn lower(program: &Program) -> Result<MirProgram, String> {
+    let mut lowerer = ProgramLowerer::new();
+    lowerer.collect_items(program);
+    let mut functions = Vec::new();
+    for item in &program.items {
+        if let Item::Fn(f) = item {
+            functions.push(lowerer.lower_fn(f)?);
+        }
+    }
+    Ok(MirProgram {
+        structs: lowerer.structs,
+        enums: lowerer.enums,
+        functions,
+    })
+}
+
+struct ProgramLowerer {
+    structs: HashMap<String, Vec<(String, Type)>>,
+    enums: HashMap<String, Vec<(String, Vec<Type>)>>,
+    fn_sigs: HashMap<String, (Vec<Type>, Type)>,
+}
+
+impl ProgramLowerer {
+    fn new() -> Self {
+        Self {
+            structs: HashMap::new(),
+            enums: HashMap::new(),
+            fn_sigs: HashMap::new(),
+        }
+    }
+
+    fn resolve_type(&self, te: &TypeExpr) -> Type {
+        match te {
+            TypeExpr::Unit(_) => Type::Unit,
+            TypeExpr::Named { name, args, .. } => match name.as_str() {
+                "Int" => Type::Int,
+                "Float" => Type::Float,
+                "Bool" => Type::Bool,
+                "String" => Type::String,
+                "List" if args.len() == 1 => Type::List(Box::new(self.resolve_type(&args[0]))),
+                "Option" if args.len() == 1 => Type::Option(Box::new(self.resolve_type(&args[0]))),
+                "Result" if args.len() == 2 => Type::Result(
+                    Box::new(self.resolve_type(&args[0])),
+                    Box::new(self.resolve_type(&args[1])),
+                ),
+                _ if self.structs.contains_key(name) => Type::Struct(name.clone()),
+                _ if self.enums.contains_key(name) => Type::Enum(name.clone()),
+                _ => Type::Unknown,
+            },
+        }
+    }
+
+    fn collect_items(&mut self, program: &Program) {
+        for item in &program.items {
+            match item {
+                Item::Struct(s) => {
+                    self.structs.insert(s.name.clone(), Vec::new());
+                }
+                Item::Enum(e) => {
+                    self.enums.insert(e.name.clone(), Vec::new());
+                }
+                Item::Fn(_) => {}
+            }
+        }
+        for item in &program.items {
+            match item {
+                Item::Struct(s) => {
+                    let fields = s
+                        .fields
+                        .iter()
+                        .map(|f| (f.name.clone(), self.resolve_type(&f.ty)))
+                        .collect();
+                    self.structs.insert(s.name.clone(), fields);
+                }
+                Item::Enum(e) => {
+                    let variants = e
+                        .variants
+                        .iter()
+                        .map(|v| {
+                            let ps = v.payload.iter().map(|t| self.resolve_type(t)).collect();
+                            (v.name.clone(), ps)
+                        })
+                        .collect();
+                    self.enums.insert(e.name.clone(), variants);
+                }
+                Item::Fn(f) => {
+                    let params = f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
+                    let ret = f
+                        .ret_type
+                        .as_ref()
+                        .map(|t| self.resolve_type(t))
+                        .unwrap_or(Type::Unit);
+                    self.fn_sigs.insert(f.name.clone(), (params, ret));
+                }
+            }
+        }
+    }
+
+    fn lower_fn(&self, f: &FnDef) -> Result<MirFn, String> {
+        let (param_tys, ret_ty) = self
+            .fn_sigs
+            .get(&f.name)
+            .cloned()
+            .unwrap_or_else(|| (Vec::new(), Type::Unit));
+
+        let mut fl = FnLowerer {
+            prog: self,
+            ret_ty: ret_ty.clone(),
+            locals: Vec::new(),
+            blocks: Vec::new(),
+            current_bb: BlockId(0),
+            terminated: false,
+            scopes: vec![HashMap::new()],
+            rc_scopes: vec![Vec::new()],
+            loop_stack: Vec::new(),
+        };
+
+        let entry = fl.new_block();
+        fl.current_bb = entry;
+
+        let mut params = Vec::with_capacity(f.params.len());
+        for (p, ty) in f.params.iter().zip(param_tys.iter()) {
+            let id = fl.alloc_local(Some(p.name.clone()), ty.clone());
+            fl.define_var(p.name.clone(), id, ty.clone(), false);
+            params.push((id, ty.clone()));
+        }
+
+        let expected = if ret_ty == Type::Unit {
+            None
+        } else {
+            Some(&ret_ty)
+        };
+        let (tail_op, _) = fl.lower_block(&f.body, expected)?;
+        if !fl.terminated {
+            if ret_ty == Type::Unit {
+                fl.emit_release_all_scopes(None);
+                fl.terminate(Terminator::Return(None));
+            } else {
+                let ret_op = tail_op.unwrap_or(Operand::Unit);
+                if let Operand::Copy(id) = &ret_op {
+                    if is_refcounted(&ret_ty) {
+                        fl.push_stmt(MirStmt::Retain(*id));
+                    }
+                }
+                fl.emit_release_all_scopes(None);
+                fl.terminate(Terminator::Return(Some(ret_op)));
+            }
+        }
+
+        Ok(MirFn {
+            name: f.name.clone(),
+            params,
+            ret: ret_ty,
+            locals: fl.locals,
+            blocks: fl.blocks,
+        })
+    }
+}
+
+struct FnLowerer<'a> {
+    prog: &'a ProgramLowerer,
+    ret_ty: Type,
+    locals: Vec<MirLocal>,
+    blocks: Vec<BasicBlock>,
+    current_bb: BlockId,
+    terminated: bool,
+    scopes: Vec<HashMap<String, (LocalId, Type)>>,
+    rc_scopes: Vec<Vec<LocalId>>,
+    loop_stack: Vec<(BlockId, BlockId)>,
+}
+
+impl<'a> FnLowerer<'a> {
+    fn new_block(&mut self) -> BlockId {
+        let id = BlockId(self.blocks.len());
+        self.blocks.push(BasicBlock {
+            id,
+            stmts: Vec::new(),
+            term: Terminator::Unreachable,
+        });
+        id
+    }
+
+    fn switch_to(&mut self, bb: BlockId) {
+        self.current_bb = bb;
+        self.terminated = false;
+    }
+
+    fn push_stmt(&mut self, stmt: MirStmt) {
+        if !self.terminated {
+            self.blocks[self.current_bb.0].stmts.push(stmt);
+        }
+    }
+
+    fn terminate(&mut self, term: Terminator) {
+        if !self.terminated {
+            self.blocks[self.current_bb.0].term = term;
+            self.terminated = true;
+        }
+    }
+
+    fn alloc_local(&mut self, name: Option<String>, ty: Type) -> LocalId {
+        let id = LocalId(self.locals.len());
+        self.locals.push(MirLocal { id, name, ty });
+        id
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+        self.rc_scopes.push(Vec::new());
+    }
+
+    fn pop_scope(&mut self) {
+        if let Some(rc_locals) = self.rc_scopes.pop() {
+            for id in rc_locals.into_iter().rev() {
+                self.push_stmt(MirStmt::Release(id));
+            }
+        }
+        self.scopes.pop();
+    }
+
+    fn emit_release_all_scopes(&mut self, skip: Option<LocalId>) {
+        let all: Vec<LocalId> = self
+            .rc_scopes
+            .iter()
+            .rev()
+            .flat_map(|s| s.iter().rev().copied())
+            .filter(|id| Some(*id) != skip)
+            .collect();
+        for id in all {
+            self.push_stmt(MirStmt::Release(id));
+        }
+    }
+
+    fn define_var(&mut self, name: String, id: LocalId, ty: Type, owned_rc: bool) {
+        if let Some(top) = self.scopes.last_mut() {
+            top.insert(name, (id, ty.clone()));
+        }
+        if owned_rc && is_refcounted(&ty) {
+            if let Some(rc_top) = self.rc_scopes.last_mut() {
+                rc_top.push(id);
+            }
+        }
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<(LocalId, Type)> {
+        for s in self.scopes.iter().rev() {
+            if let Some(entry) = s.get(name) {
+                return Some(entry.clone());
+            }
+        }
+        None
+    }
+
+    fn assign_to_new_local(&mut self, rval: Rvalue, ty: Type) -> LocalId {
+        let id = self.alloc_local(None, ty.clone());
+        if let Rvalue::Use(Operand::Copy(src)) = &rval {
+            if is_refcounted(&ty) {
+                self.push_stmt(MirStmt::Retain(*src));
+            }
+        }
+        self.push_stmt(MirStmt::Assign(id, rval));
+        if is_refcounted(&ty) {
+            if let Some(rc_top) = self.rc_scopes.last_mut() {
+                rc_top.push(id);
+            }
+        }
+        id
+    }
+
+    fn lower_block(
+        &mut self,
+        block: &Block,
+        expected: Option<&Type>,
+    ) -> Result<(Option<Operand>, Type), String> {
+        self.push_scope();
+        for stmt in &block.stmts {
+            self.lower_stmt(stmt)?;
+            if self.terminated {
+                break;
+            }
+        }
+        let res = if !self.terminated {
+            if let Some(tail) = &block.tail {
+                let (op, ty) = self.lower_expr(tail, expected)?;
+                if !self.terminated {
+                    if let Operand::Copy(id) = &op {
+                        if is_refcounted(&ty) {
+                            self.push_stmt(MirStmt::Retain(*id));
+                        }
+                    }
+                }
+                (Some(op), ty)
+            } else {
+                (None, Type::Unit)
+            }
+        } else {
+            (None, Type::Unit)
+        };
+        if !self.terminated {
+            self.pop_scope();
+        } else {
+            self.rc_scopes.pop();
+            self.scopes.pop();
+        }
+        Ok(res)
+    }
+
+    fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
+        match stmt {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                let ann_ty = ty.as_ref().map(|t| self.prog.resolve_type(t));
+                let (op, val_ty) = self.lower_expr(value, ann_ty.as_ref())?;
+                if self.terminated {
+                    return Ok(());
+                }
+                let final_ty = ann_ty.unwrap_or(val_ty);
+                let id = self.alloc_local(Some(name.clone()), final_ty.clone());
+                if let Operand::Copy(src) = &op {
+                    if is_refcounted(&final_ty) {
+                        self.push_stmt(MirStmt::Retain(*src));
+                    }
+                }
+                self.push_stmt(MirStmt::Assign(id, Rvalue::Use(op)));
+                self.define_var(name.clone(), id, final_ty, true);
+            }
+            Stmt::Assign { name, value, .. } => {
+                let (id, ty) = self
+                    .lookup_var(name)
+                    .ok_or_else(|| format!("unknown variable `{name}`"))?;
+                let (op, _) = self.lower_expr(value, Some(&ty))?;
+                if self.terminated {
+                    return Ok(());
+                }
+                if is_refcounted(&ty) {
+                    if let Operand::Copy(src) = &op {
+                        self.push_stmt(MirStmt::Retain(*src));
+                    }
+                    self.push_stmt(MirStmt::Release(id));
+                }
+                self.push_stmt(MirStmt::Assign(id, Rvalue::Use(op)));
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(expr) = value {
+                    let ret_ty = self.ret_ty.clone();
+                    let (op, _) = self.lower_expr(expr, Some(&ret_ty))?;
+                    if self.terminated {
+                        return Ok(());
+                    }
+                    if let Operand::Copy(id) = &op {
+                        if is_refcounted(&ret_ty) {
+                            self.push_stmt(MirStmt::Retain(*id));
+                        }
+                    }
+                    self.emit_release_all_scopes(None);
+                    self.terminate(Terminator::Return(Some(op)));
+                } else {
+                    self.emit_release_all_scopes(None);
+                    self.terminate(Terminator::Return(None));
+                }
+            }
+            Stmt::Break(_) => {
+                let (_, exit_bb) = *self
+                    .loop_stack
+                    .last()
+                    .ok_or_else(|| "`break` outside of loop".to_string())?;
+                self.terminate(Terminator::Goto(exit_bb));
+            }
+            Stmt::Continue(_) => {
+                let (cont_bb, _) = *self
+                    .loop_stack
+                    .last()
+                    .ok_or_else(|| "`continue` outside of loop".to_string())?;
+                self.terminate(Terminator::Goto(cont_bb));
+            }
+            Stmt::While { cond, body, .. } => {
+                let head_bb = self.new_block();
+                let body_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.terminate(Terminator::Goto(head_bb));
+
+                self.switch_to(head_bb);
+                let (c_op, _) = self.lower_expr(cond, Some(&Type::Bool))?;
+                self.terminate(Terminator::Branch {
+                    cond: c_op,
+                    then_bb: body_bb,
+                    else_bb: exit_bb,
+                });
+
+                self.switch_to(body_bb);
+                self.loop_stack.push((head_bb, exit_bb));
+                let _ = self.lower_block(body, None)?;
+                self.loop_stack.pop();
+                if !self.terminated {
+                    self.terminate(Terminator::Goto(head_bb));
+                }
+
+                self.switch_to(exit_bb);
+            }
+            Stmt::Loop { body, .. } => {
+                let head_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.terminate(Terminator::Goto(head_bb));
+
+                self.switch_to(head_bb);
+                self.loop_stack.push((head_bb, exit_bb));
+                let _ = self.lower_block(body, None)?;
+                self.loop_stack.pop();
+                if !self.terminated {
+                    self.terminate(Terminator::Goto(head_bb));
+                }
+
+                self.switch_to(exit_bb);
+            }
+            Stmt::For {
+                var, iter, body, ..
+            } => {
+                let head_bb = self.new_block();
+                let body_bb = self.new_block();
+                let step_bb = self.new_block();
+                let exit_bb = self.new_block();
+
+                match iter {
+                    ForIter::Range { start, end } => {
+                        let (s_op, _) = self.lower_expr(start, Some(&Type::Int))?;
+                        let (e_op, _) = self.lower_expr(end, Some(&Type::Int))?;
+                        let idx_id = self.alloc_local(Some(var.clone()), Type::Int);
+                        let end_id = self.alloc_local(None, Type::Int);
+                        self.push_stmt(MirStmt::Assign(idx_id, Rvalue::Use(s_op)));
+                        self.push_stmt(MirStmt::Assign(end_id, Rvalue::Use(e_op)));
+                        self.terminate(Terminator::Goto(head_bb));
+
+                        self.switch_to(head_bb);
+                        let cond_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Lt,
+                                left: Operand::Copy(idx_id),
+                                right: Operand::Copy(end_id),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Copy(cond_id),
+                            then_bb: body_bb,
+                            else_bb: exit_bb,
+                        });
+
+                        self.switch_to(body_bb);
+                        self.push_scope();
+                        self.define_var(var.clone(), idx_id, Type::Int, false);
+                        self.loop_stack.push((step_bb, exit_bb));
+                        let _ = self.lower_block(body, None)?;
+                        self.loop_stack.pop();
+                        if !self.terminated {
+                            self.pop_scope();
+                            self.terminate(Terminator::Goto(step_bb));
+                        } else {
+                            self.rc_scopes.pop();
+                            self.scopes.pop();
+                        }
+
+                        self.switch_to(step_bb);
+                        let next_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: Operand::Copy(idx_id),
+                                right: Operand::Int(1),
+                                ty: Type::Int,
+                            },
+                            Type::Int,
+                        );
+                        self.push_stmt(MirStmt::Assign(
+                            idx_id,
+                            Rvalue::Use(Operand::Copy(next_id)),
+                        ));
+                        self.terminate(Terminator::Goto(head_bb));
+
+                        self.switch_to(exit_bb);
+                    }
+                    ForIter::Expr(expr) => {
+                        let (l_op, l_ty) = self.lower_expr(expr, None)?;
+                        let elem_ty = match l_ty {
+                            Type::List(inner) => *inner,
+                            _ => Type::Int,
+                        };
+                        let len_id =
+                            self.assign_to_new_local(Rvalue::ListLen(l_op.clone()), Type::Int);
+                        let idx_id = self.alloc_local(None, Type::Int);
+                        self.push_stmt(MirStmt::Assign(idx_id, Rvalue::Use(Operand::Int(0))));
+                        self.terminate(Terminator::Goto(head_bb));
+
+                        self.switch_to(head_bb);
+                        let cond_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Lt,
+                                left: Operand::Copy(idx_id),
+                                right: Operand::Copy(len_id),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Copy(cond_id),
+                            then_bb: body_bb,
+                            else_bb: exit_bb,
+                        });
+
+                        self.switch_to(body_bb);
+                        self.push_scope();
+                        let item_id = self.assign_to_new_local(
+                            Rvalue::ListIndex {
+                                base: l_op,
+                                index: Operand::Copy(idx_id),
+                            },
+                            elem_ty.clone(),
+                        );
+                        self.define_var(var.clone(), item_id, elem_ty, false);
+                        self.loop_stack.push((step_bb, exit_bb));
+                        let _ = self.lower_block(body, None)?;
+                        self.loop_stack.pop();
+                        if !self.terminated {
+                            self.pop_scope();
+                            self.terminate(Terminator::Goto(step_bb));
+                        } else {
+                            self.rc_scopes.pop();
+                            self.scopes.pop();
+                        }
+
+                        self.switch_to(step_bb);
+                        let next_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: Operand::Copy(idx_id),
+                                right: Operand::Int(1),
+                                ty: Type::Int,
+                            },
+                            Type::Int,
+                        );
+                        self.push_stmt(MirStmt::Assign(
+                            idx_id,
+                            Rvalue::Use(Operand::Copy(next_id)),
+                        ));
+                        self.terminate(Terminator::Goto(head_bb));
+
+                        self.switch_to(exit_bb);
+                    }
+                }
+            }
+            Stmt::Expr(e) => {
+                let _ = self.lower_expr(e, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_expr(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Type>,
+    ) -> Result<(Operand, Type), String> {
+        match expr {
+            Expr::Int(n, _) => Ok((Operand::Int(*n), Type::Int)),
+            Expr::Float(x, _) => Ok((Operand::Float(*x), Type::Float)),
+            Expr::Bool(b, _) => Ok((Operand::Bool(*b), Type::Bool)),
+            Expr::Ident(name, _) => {
+                if let Some((id, ty)) = self.lookup_var(name) {
+                    return Ok((Operand::Copy(id), ty));
+                }
+                if name == "None" {
+                    let opt_ty = expected
+                        .cloned()
+                        .unwrap_or_else(|| Type::Option(Box::new(Type::Int)));
+                    let id = self
+                        .assign_to_new_local(Rvalue::OptionNone(opt_ty.clone()), opt_ty.clone());
+                    return Ok((Operand::Copy(id), opt_ty));
+                }
+                Err(format!("unknown identifier `{name}` in MIR lowering"))
+            }
+            Expr::String(parts, _) => {
+                if parts.len() == 1 {
+                    if let ExprStringPart::Text(t) = &parts[0] {
+                        return Ok((Operand::Str(t.clone()), Type::String));
+                    }
+                }
+                let mut mir_parts = Vec::with_capacity(parts.len());
+                for part in parts {
+                    match part {
+                        ExprStringPart::Text(t) => mir_parts.push(MirStrPart::Text(t.clone())),
+                        ExprStringPart::Expr(e) => {
+                            let (op, ty) = self.lower_expr(e, None)?;
+                            mir_parts.push(MirStrPart::Val(op, ty));
+                        }
+                    }
+                }
+                let id = self.assign_to_new_local(Rvalue::StringInterp(mir_parts), Type::String);
+                Ok((Operand::Copy(id), Type::String))
+            }
+            Expr::List(items, _) => {
+                let mut elem_ty = match expected {
+                    Some(Type::List(inner)) => (**inner).clone(),
+                    _ => Type::Unknown,
+                };
+                let mut ops = Vec::with_capacity(items.len());
+                for item in items {
+                    let hint = if elem_ty == Type::Unknown {
+                        None
+                    } else {
+                        Some(&elem_ty)
+                    };
+                    let (op, ty) = self.lower_expr(item, hint)?;
+                    if elem_ty == Type::Unknown {
+                        elem_ty = ty;
+                    }
+                    ops.push(op);
+                }
+                if elem_ty == Type::Unknown {
+                    elem_ty = Type::Int;
+                }
+                let list_ty = Type::List(Box::new(elem_ty.clone()));
+                let id = self.assign_to_new_local(
+                    Rvalue::ListNew {
+                        elem_ty,
+                        items: ops,
+                    },
+                    list_ty.clone(),
+                );
+                Ok((Operand::Copy(id), list_ty))
+            }
+            Expr::StructLit { name, fields, .. } => {
+                let sfields = self.prog.structs.get(name).cloned().unwrap_or_default();
+                let mut fops = Vec::with_capacity(fields.len());
+                for (fname, fexpr) in fields {
+                    let fty = sfields
+                        .iter()
+                        .find(|(n, _)| n == fname)
+                        .map(|(_, t)| t.clone());
+                    let (op, _) = self.lower_expr(fexpr, fty.as_ref())?;
+                    fops.push((fname.clone(), op));
+                }
+                let ty = Type::Struct(name.clone());
+                let id = self.assign_to_new_local(
+                    Rvalue::StructLit {
+                        name: name.clone(),
+                        fields: fops,
+                    },
+                    ty.clone(),
+                );
+                Ok((Operand::Copy(id), ty))
+            }
+            Expr::Field { base, name, .. } => {
+                if let Expr::Ident(enum_name, _) = base.as_ref() {
+                    if self.prog.enums.contains_key(enum_name) {
+                        let ty = Type::Enum(enum_name.clone());
+                        let id = self.assign_to_new_local(
+                            Rvalue::EnumVariant {
+                                enum_name: enum_name.clone(),
+                                variant: name.clone(),
+                                payload: Vec::new(),
+                            },
+                            ty.clone(),
+                        );
+                        return Ok((Operand::Copy(id), ty));
+                    }
+                }
+                let (b_op, b_ty) = self.lower_expr(base, None)?;
+                let Type::Struct(sname) = b_ty else {
+                    return Err("field access on non-struct".to_string());
+                };
+                let fty = self
+                    .prog
+                    .structs
+                    .get(&sname)
+                    .and_then(|fs| fs.iter().find(|(n, _)| n == name))
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or(Type::Unknown);
+                let id = self.assign_to_new_local(
+                    Rvalue::Field {
+                        base: b_op,
+                        struct_name: sname,
+                        field: name.clone(),
+                    },
+                    fty.clone(),
+                );
+                Ok((Operand::Copy(id), fty))
+            }
+            Expr::Index { base, index, .. } => {
+                let (b_op, b_ty) = self.lower_expr(base, None)?;
+                let (i_op, _) = self.lower_expr(index, Some(&Type::Int))?;
+                let elem_ty = match b_ty {
+                    Type::List(inner) => *inner,
+                    _ => Type::Int,
+                };
+                let id = self.assign_to_new_local(
+                    Rvalue::ListIndex {
+                        base: b_op,
+                        index: i_op,
+                    },
+                    elem_ty.clone(),
+                );
+                Ok((Operand::Copy(id), elem_ty))
+            }
+            Expr::Try { expr, .. } => {
+                let ret_ty = self.ret_ty.clone();
+                let (val_op, val_ty) = self.lower_expr(expr, Some(&ret_ty))?;
+                let ok_ty = match &val_ty {
+                    Type::Result(ok, _) => (**ok).clone(),
+                    _ => Type::Unknown,
+                };
+                let tag_id = self.assign_to_new_local(Rvalue::EnumTag(val_op.clone()), Type::Int);
+                let is_ok = self.assign_to_new_local(
+                    Rvalue::Binary {
+                        op: BinaryOp::Eq,
+                        left: Operand::Copy(tag_id),
+                        right: Operand::Int(0),
+                        ty: Type::Bool,
+                    },
+                    Type::Bool,
+                );
+                let ok_bb = self.new_block();
+                let err_bb = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond: Operand::Copy(is_ok),
+                    then_bb: ok_bb,
+                    else_bb: err_bb,
+                });
+
+                self.switch_to(err_bb);
+                let err_ty = match &ret_ty {
+                    Type::Result(_, e) => (**e).clone(),
+                    _ => Type::String,
+                };
+                let err_val =
+                    self.assign_to_new_local(Rvalue::ResultErrVal(val_op.clone()), err_ty.clone());
+                if is_refcounted(&err_ty) {
+                    self.push_stmt(MirStmt::Retain(err_val));
+                }
+                let wrapped = self.assign_to_new_local(
+                    Rvalue::ResultErr {
+                        val: Operand::Copy(err_val),
+                        res_ty: ret_ty,
+                    },
+                    self.ret_ty.clone(),
+                );
+                self.emit_release_all_scopes(Some(wrapped));
+                self.terminate(Terminator::Return(Some(Operand::Copy(wrapped))));
+
+                self.switch_to(ok_bb);
+                let ok_val = self.assign_to_new_local(Rvalue::ResultOkVal(val_op), ok_ty.clone());
+                Ok((Operand::Copy(ok_val), ok_ty))
+            }
+            Expr::Unary { op, expr, .. } => {
+                let (opnd, ty) = self.lower_expr(expr, expected)?;
+                let res_ty = match op {
+                    UnaryOp::Neg => ty,
+                    UnaryOp::Not => Type::Bool,
+                };
+                let id = self
+                    .assign_to_new_local(Rvalue::Unary(*op, opnd, res_ty.clone()), res_ty.clone());
+                Ok((Operand::Copy(id), res_ty))
+            }
+            Expr::Binary {
+                op, left, right, ..
+            } => {
+                if *op == BinaryOp::And || *op == BinaryOp::Or {
+                    let res_id = self.alloc_local(None, Type::Bool);
+                    let (l_op, _) = self.lower_expr(left, Some(&Type::Bool))?;
+                    self.push_stmt(MirStmt::Assign(res_id, Rvalue::Use(l_op)));
+                    let rhs_bb = self.new_block();
+                    let merge_bb = self.new_block();
+                    if *op == BinaryOp::And {
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Copy(res_id),
+                            then_bb: rhs_bb,
+                            else_bb: merge_bb,
+                        });
+                    } else {
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Copy(res_id),
+                            then_bb: merge_bb,
+                            else_bb: rhs_bb,
+                        });
+                    }
+                    self.switch_to(rhs_bb);
+                    let (r_op, _) = self.lower_expr(right, Some(&Type::Bool))?;
+                    if !self.terminated {
+                        self.push_stmt(MirStmt::Assign(res_id, Rvalue::Use(r_op)));
+                        self.terminate(Terminator::Goto(merge_bb));
+                    }
+                    self.switch_to(merge_bb);
+                    return Ok((Operand::Copy(res_id), Type::Bool));
+                }
+
+                let (l_op, l_ty) = self.lower_expr(left, None)?;
+                let (r_op, _) = self.lower_expr(right, Some(&l_ty))?;
+                let res_ty = match op {
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Rem => l_ty,
+                    _ => Type::Bool,
+                };
+                let id = self.assign_to_new_local(
+                    Rvalue::Binary {
+                        op: *op,
+                        left: l_op,
+                        right: r_op,
+                        ty: res_ty.clone(),
+                    },
+                    res_ty.clone(),
+                );
+                Ok((Operand::Copy(id), res_ty))
+            }
+            Expr::Call { callee, args, .. } => self.lower_call(callee, args, expected),
+            Expr::Block(b) => {
+                let (op, ty) = self.lower_block(b, expected)?;
+                Ok((op.unwrap_or(Operand::Unit), ty))
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let (c_op, _) = self.lower_expr(cond, Some(&Type::Bool))?;
+                let then_bb = self.new_block();
+                let else_bb = self.new_block();
+                let merge_bb = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond: c_op,
+                    then_bb,
+                    else_bb,
+                });
+
+                self.switch_to(then_bb);
+                let (t_op, t_ty) = self.lower_block(then_branch, expected)?;
+                let then_end_bb = self.current_bb;
+                let then_term = self.terminated;
+
+                let res_ty = expected.cloned().unwrap_or(t_ty);
+                let res_id = if res_ty == Type::Unit {
+                    None
+                } else {
+                    Some(self.alloc_local(None, res_ty.clone()))
+                };
+                if !then_term {
+                    if let (Some(rid), Some(top)) = (res_id, t_op) {
+                        self.push_stmt(MirStmt::Assign(rid, Rvalue::Use(top)));
+                    }
+                    self.terminate(Terminator::Goto(merge_bb));
+                }
+
+                self.switch_to(else_bb);
+                if let Some(eb) = else_branch {
+                    let (e_op, _) = self.lower_expr(eb, Some(&res_ty))?;
+                    if !self.terminated {
+                        if let Some(rid) = res_id {
+                            self.push_stmt(MirStmt::Assign(rid, Rvalue::Use(e_op)));
+                        }
+                        self.terminate(Terminator::Goto(merge_bb));
+                    }
+                } else {
+                    self.terminate(Terminator::Goto(merge_bb));
+                }
+
+                self.switch_to(merge_bb);
+                let _ = then_end_bb;
+                Ok((res_id.map(Operand::Copy).unwrap_or(Operand::Unit), res_ty))
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => self.lower_match(scrutinee, arms, expected),
+        }
+    }
+
+    fn lower_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        expected: Option<&Type>,
+    ) -> Result<(Operand, Type), String> {
+        match callee {
+            Expr::Ident(name, _) => match name.as_str() {
+                "print" => {
+                    let (op, ty) = self.lower_expr(&args[0], None)?;
+                    self.push_stmt(MirStmt::Print(op, ty));
+                    Ok((Operand::Unit, Type::Unit))
+                }
+                "panic" => {
+                    let (op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                    self.push_stmt(MirStmt::Panic(op));
+                    self.terminate(Terminator::Unreachable);
+                    Ok((Operand::Unit, Type::Unknown))
+                }
+                "Some" => {
+                    let inner_hint = match expected {
+                        Some(Type::Option(inner)) => Some((**inner).clone()),
+                        _ => None,
+                    };
+                    let (op, ty) = self.lower_expr(&args[0], inner_hint.as_ref())?;
+                    let opt_ty = Type::Option(Box::new(ty));
+                    let id = self.assign_to_new_local(
+                        Rvalue::OptionSome(op, opt_ty.clone()),
+                        opt_ty.clone(),
+                    );
+                    Ok((Operand::Copy(id), opt_ty))
+                }
+                "Ok" => {
+                    let (ok_hint, err_hint) = match expected {
+                        Some(Type::Result(ok, err)) => (Some((**ok).clone()), (**err).clone()),
+                        _ => (None, Type::String),
+                    };
+                    let (op, ok_ty) = self.lower_expr(&args[0], ok_hint.as_ref())?;
+                    let res_ty = Type::Result(Box::new(ok_ty), Box::new(err_hint));
+                    let id = self.assign_to_new_local(
+                        Rvalue::ResultOk {
+                            val: op,
+                            res_ty: res_ty.clone(),
+                        },
+                        res_ty.clone(),
+                    );
+                    Ok((Operand::Copy(id), res_ty))
+                }
+                "Err" => {
+                    let (ok_hint, err_hint) = match expected {
+                        Some(Type::Result(ok, err)) => ((**ok).clone(), Some((**err).clone())),
+                        _ => (Type::Int, None),
+                    };
+                    let (op, err_ty) = self.lower_expr(&args[0], err_hint.as_ref())?;
+                    let res_ty = Type::Result(Box::new(ok_hint), Box::new(err_ty));
+                    let id = self.assign_to_new_local(
+                        Rvalue::ResultErr {
+                            val: op,
+                            res_ty: res_ty.clone(),
+                        },
+                        res_ty.clone(),
+                    );
+                    Ok((Operand::Copy(id), res_ty))
+                }
+                "args" => {
+                    let ty = Type::List(Box::new(Type::String));
+                    let id = self.alloc_local(None, ty.clone());
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "args".to_string(),
+                        args: Vec::new(),
+                    });
+                    if let Some(rc_top) = self.rc_scopes.last_mut() {
+                        rc_top.push(id);
+                    }
+                    Ok((Operand::Copy(id), ty))
+                }
+                "read_stdin" | "read_file" => {
+                    let mut arg_ops = Vec::with_capacity(args.len());
+                    for arg in args {
+                        let (op, _) = self.lower_expr(arg, Some(&Type::String))?;
+                        arg_ops.push(op);
+                    }
+                    let ty = Type::Result(Box::new(Type::String), Box::new(Type::String));
+                    let id = self.alloc_local(None, ty.clone());
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: name.clone(),
+                        args: arg_ops,
+                    });
+                    Ok((Operand::Copy(id), ty))
+                }
+                "write_file" => {
+                    let mut arg_ops = Vec::with_capacity(args.len());
+                    for arg in args {
+                        let (op, _) = self.lower_expr(arg, Some(&Type::String))?;
+                        arg_ops.push(op);
+                    }
+                    let ty = Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+                    let id = self.alloc_local(None, ty.clone());
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: name.clone(),
+                        args: arg_ops,
+                    });
+                    Ok((Operand::Copy(id), ty))
+                }
+                _ => {
+                    let (param_tys, ret_ty) = self
+                        .prog
+                        .fn_sigs
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown function `{name}`"))?;
+                    let mut arg_ops = Vec::with_capacity(args.len());
+                    for (i, arg) in args.iter().enumerate() {
+                        let (op, _) = self.lower_expr(arg, param_tys.get(i))?;
+                        arg_ops.push(op);
+                    }
+                    if ret_ty == Type::Unit {
+                        self.push_stmt(MirStmt::Call {
+                            dst: None,
+                            callee: name.clone(),
+                            args: arg_ops,
+                        });
+                        Ok((Operand::Unit, Type::Unit))
+                    } else {
+                        let id = self.alloc_local(None, ret_ty.clone());
+                        self.push_stmt(MirStmt::Call {
+                            dst: Some(id),
+                            callee: name.clone(),
+                            args: arg_ops,
+                        });
+                        if is_refcounted(&ret_ty) {
+                            if let Some(rc_top) = self.rc_scopes.last_mut() {
+                                rc_top.push(id);
+                            }
+                        }
+                        Ok((Operand::Copy(id), ret_ty))
+                    }
+                }
+            },
+            Expr::Field { base, name, .. } => {
+                if let Expr::Ident(enum_name, _) = base.as_ref() {
+                    if let Some(variants) = self.prog.enums.get(enum_name).cloned() {
+                        let ps = variants
+                            .iter()
+                            .find(|(vn, _)| vn == name)
+                            .map(|(_, ps)| ps.clone())
+                            .unwrap_or_default();
+                        let mut arg_ops = Vec::with_capacity(args.len());
+                        for (i, arg) in args.iter().enumerate() {
+                            let (op, _) = self.lower_expr(arg, ps.get(i))?;
+                            arg_ops.push(op);
+                        }
+                        let ty = Type::Enum(enum_name.clone());
+                        let id = self.assign_to_new_local(
+                            Rvalue::EnumVariant {
+                                enum_name: enum_name.clone(),
+                                variant: name.clone(),
+                                payload: arg_ops,
+                            },
+                            ty.clone(),
+                        );
+                        return Ok((Operand::Copy(id), ty));
+                    }
+                }
+                let (b_op, b_ty) = self.lower_expr(base, None)?;
+                match (b_ty, name.as_str()) {
+                    (Type::List(_), "len") => {
+                        let id = self.assign_to_new_local(Rvalue::ListLen(b_op), Type::Int);
+                        Ok((Operand::Copy(id), Type::Int))
+                    }
+                    (Type::String, "len") => {
+                        let id = self.assign_to_new_local(Rvalue::StringLen(b_op), Type::Int);
+                        Ok((Operand::Copy(id), Type::Int))
+                    }
+                    (Type::String, "lines") => {
+                        let ty = Type::List(Box::new(Type::String));
+                        let id = self.assign_to_new_local(Rvalue::StringLines(b_op), ty.clone());
+                        Ok((Operand::Copy(id), ty))
+                    }
+                    (Type::String, "contains") => {
+                        let (sub_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                        let id = self.assign_to_new_local(
+                            Rvalue::StringContains {
+                                base: b_op,
+                                sub: sub_op,
+                            },
+                            Type::Bool,
+                        );
+                        Ok((Operand::Copy(id), Type::Bool))
+                    }
+                    (Type::List(inner), "push") => {
+                        let (item_op, _) = self.lower_expr(&args[0], Some(&inner))?;
+                        self.push_stmt(MirStmt::ListPush {
+                            list: b_op,
+                            item: item_op,
+                        });
+                        Ok((Operand::Unit, Type::Unit))
+                    }
+                    _ => Err(format!("unknown method `{name}` in MIR lowering")),
+                }
+            }
+            _ => Err("unsupported call target in MIR lowering".to_string()),
+        }
+    }
+
+    fn lower_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        expected: Option<&Type>,
+    ) -> Result<(Operand, Type), String> {
+        let (s_op, s_ty) = self.lower_expr(scrutinee, None)?;
+        let merge_bb = self.new_block();
+        let mut res_ty = expected.cloned().unwrap_or(Type::Unknown);
+        let mut res_id: Option<LocalId> = if res_ty == Type::Unit {
+            None
+        } else if res_ty != Type::Unknown {
+            Some(self.alloc_local(None, res_ty.clone()))
+        } else {
+            None
+        };
+
+        for arm in arms {
+            let arm_bb = self.new_block();
+            let next_bb = self.new_block();
+
+            let cond_op = self.lower_pattern_cond(&s_op, &s_ty, &arm.pattern);
+            self.terminate(Terminator::Branch {
+                cond: cond_op,
+                then_bb: arm_bb,
+                else_bb: next_bb,
+            });
+
+            self.switch_to(arm_bb);
+            self.push_scope();
+            self.lower_pattern_bindings(&s_op, &s_ty, &arm.pattern);
+            let hint = if res_ty == Type::Unknown {
+                None
+            } else {
+                Some(&res_ty)
+            };
+            let (body_op, body_ty) = self.lower_expr(&arm.body, hint)?;
+            if res_ty == Type::Unknown {
+                res_ty = body_ty;
+                if res_ty != Type::Unit {
+                    res_id = Some(self.alloc_local(None, res_ty.clone()));
+                }
+            }
+            if !self.terminated {
+                if let Some(rid) = res_id {
+                    self.push_stmt(MirStmt::Assign(rid, Rvalue::Use(body_op)));
+                }
+                self.pop_scope();
+                self.terminate(Terminator::Goto(merge_bb));
+            } else {
+                self.rc_scopes.pop();
+                self.scopes.pop();
+            }
+
+            self.switch_to(next_bb);
+        }
+
+        // Fallthrough if no arm matched (unreachable for exhaustive matches)
+        self.terminate(Terminator::Goto(merge_bb));
+        self.switch_to(merge_bb);
+        if res_ty == Type::Unknown {
+            res_ty = Type::Unit;
+        }
+        Ok((res_id.map(Operand::Copy).unwrap_or(Operand::Unit), res_ty))
+    }
+
+    fn lower_pattern_cond(&mut self, s_op: &Operand, sty: &Type, pat: &Pattern) -> Operand {
+        match pat {
+            Pattern::Wildcard(_) => Operand::Bool(true),
+            Pattern::Int(n, _) => {
+                let id = self.assign_to_new_local(
+                    Rvalue::Binary {
+                        op: BinaryOp::Eq,
+                        left: s_op.clone(),
+                        right: Operand::Int(*n),
+                        ty: Type::Bool,
+                    },
+                    Type::Bool,
+                );
+                Operand::Copy(id)
+            }
+            Pattern::Bool(b, _) => {
+                let id = self.assign_to_new_local(
+                    Rvalue::Binary {
+                        op: BinaryOp::Eq,
+                        left: s_op.clone(),
+                        right: Operand::Bool(*b),
+                        ty: Type::Bool,
+                    },
+                    Type::Bool,
+                );
+                Operand::Copy(id)
+            }
+            Pattern::String(s, _) => {
+                let id = self.assign_to_new_local(
+                    Rvalue::Binary {
+                        op: BinaryOp::Eq,
+                        left: s_op.clone(),
+                        right: Operand::Str(s.clone()),
+                        ty: Type::Bool,
+                    },
+                    Type::Bool,
+                );
+                Operand::Copy(id)
+            }
+            Pattern::Ident(name, _) => {
+                let target_tag = match sty {
+                    Type::Option(_) if name == "None" => Some(0),
+                    Type::Enum(ename) => self.prog.enums.get(ename).and_then(|vs| {
+                        vs.iter()
+                            .position(|(vn, ps)| vn == name && ps.is_empty())
+                            .map(|i| i as i64)
+                    }),
+                    _ => None,
+                };
+                if let Some(tag) = target_tag {
+                    let tid = self.assign_to_new_local(Rvalue::EnumTag(s_op.clone()), Type::Int);
+                    let cid = self.assign_to_new_local(
+                        Rvalue::Binary {
+                            op: BinaryOp::Eq,
+                            left: Operand::Copy(tid),
+                            right: Operand::Int(tag),
+                            ty: Type::Bool,
+                        },
+                        Type::Bool,
+                    );
+                    Operand::Copy(cid)
+                } else {
+                    Operand::Bool(true)
+                }
+            }
+            Pattern::Variant { name, .. } => {
+                let target_tag = match sty {
+                    Type::Option(_) if name == "Some" => 1,
+                    Type::Result(_, _) if name == "Ok" => 0,
+                    Type::Result(_, _) if name == "Err" => 1,
+                    Type::Enum(ename) => self
+                        .prog
+                        .enums
+                        .get(ename)
+                        .and_then(|vs| vs.iter().position(|(vn, _)| vn == name))
+                        .unwrap_or(0) as i64,
+                    _ => -1,
+                };
+                let tid = self.assign_to_new_local(Rvalue::EnumTag(s_op.clone()), Type::Int);
+                let cid = self.assign_to_new_local(
+                    Rvalue::Binary {
+                        op: BinaryOp::Eq,
+                        left: Operand::Copy(tid),
+                        right: Operand::Int(target_tag),
+                        ty: Type::Bool,
+                    },
+                    Type::Bool,
+                );
+                Operand::Copy(cid)
+            }
+        }
+    }
+
+    fn lower_pattern_bindings(&mut self, s_op: &Operand, sty: &Type, pat: &Pattern) {
+        match pat {
+            Pattern::Ident(name, _) => {
+                let is_unit =
+                    match sty {
+                        Type::Option(_) => name == "None",
+                        Type::Enum(ename) => self.prog.enums.get(ename).is_some_and(|vs| {
+                            vs.iter().any(|(vn, ps)| vn == name && ps.is_empty())
+                        }),
+                        _ => false,
+                    };
+                if !is_unit {
+                    let id = self.alloc_local(Some(name.clone()), sty.clone());
+                    self.push_stmt(MirStmt::Assign(id, Rvalue::Use(s_op.clone())));
+                    self.define_var(name.clone(), id, sty.clone(), false);
+                }
+            }
+            Pattern::Variant { name, args, .. } => match sty {
+                Type::Option(inner) if name == "Some" => {
+                    if let Some(Pattern::Ident(bname, _)) = args.first() {
+                        let id = self.assign_to_new_local(
+                            Rvalue::OptionVal(s_op.clone()),
+                            (**inner).clone(),
+                        );
+                        self.define_var(bname.clone(), id, (**inner).clone(), false);
+                    }
+                }
+                Type::Result(ok, _) if name == "Ok" => {
+                    if let Some(Pattern::Ident(bname, _)) = args.first() {
+                        let id = self
+                            .assign_to_new_local(Rvalue::ResultOkVal(s_op.clone()), (**ok).clone());
+                        self.define_var(bname.clone(), id, (**ok).clone(), false);
+                    }
+                }
+                Type::Result(_, err) if name == "Err" => {
+                    if let Some(Pattern::Ident(bname, _)) = args.first() {
+                        let id = self.assign_to_new_local(
+                            Rvalue::ResultErrVal(s_op.clone()),
+                            (**err).clone(),
+                        );
+                        self.define_var(bname.clone(), id, (**err).clone(), false);
+                    }
+                }
+                Type::Enum(ename) => {
+                    if let Some(ps) = self
+                        .prog
+                        .enums
+                        .get(ename)
+                        .and_then(|vs| vs.iter().find(|(vn, _)| vn == name))
+                        .map(|(_, ps)| ps.clone())
+                    {
+                        for (i, (sub_pat, pty)) in args.iter().zip(ps.iter()).enumerate() {
+                            if let Pattern::Ident(bname, _) = sub_pat {
+                                let id = self.assign_to_new_local(
+                                    Rvalue::VariantPayload {
+                                        base: s_op.clone(),
+                                        enum_name: ename.clone(),
+                                        variant: name.clone(),
+                                        index: i,
+                                    },
+                                    pty.clone(),
+                                );
+                                self.define_var(bname.clone(), id, pty.clone(), false);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}

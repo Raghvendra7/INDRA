@@ -1,0 +1,8 @@
+[package]
+name = "ind-mir"
+version = "0.0.1"
+edition = "2021"
+
+[dependencies]
+ind-syntax = { path = "../ind-syntax" }
+ind-types = { path = "../ind-types" }

@@ -1,0 +1,154 @@
+//! Mid-level IR (MIR) definitions for IND-RA Core 0.
+
+use std::collections::HashMap;
+
+use ind_syntax::ast::{BinaryOp, UnaryOp};
+use ind_types::Type;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LocalId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlockId(pub usize);
+
+#[derive(Debug, Clone)]
+pub struct MirLocal {
+    pub id: LocalId,
+    pub name: Option<String>,
+    pub ty: Type,
+}
+
+#[derive(Debug, Clone)]
+pub enum Operand {
+    Copy(LocalId),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Unit,
+}
+
+#[derive(Debug, Clone)]
+pub enum MirStrPart {
+    Text(String),
+    Val(Operand, Type),
+}
+
+#[derive(Debug, Clone)]
+pub enum Rvalue {
+    Use(Operand),
+    Unary(UnaryOp, Operand, Type),
+    Binary {
+        op: BinaryOp,
+        left: Operand,
+        right: Operand,
+        ty: Type,
+    },
+    StructLit {
+        name: String,
+        fields: Vec<(String, Operand)>,
+    },
+    Field {
+        base: Operand,
+        struct_name: String,
+        field: String,
+    },
+    EnumVariant {
+        enum_name: String,
+        variant: String,
+        payload: Vec<Operand>,
+    },
+    OptionSome(Operand, Type),
+    OptionNone(Type),
+    ResultOk {
+        val: Operand,
+        res_ty: Type,
+    },
+    ResultErr {
+        val: Operand,
+        res_ty: Type,
+    },
+    ListNew {
+        elem_ty: Type,
+        items: Vec<Operand>,
+    },
+    ListIndex {
+        base: Operand,
+        index: Operand,
+    },
+    ListLen(Operand),
+    StringLen(Operand),
+    StringLines(Operand),
+    StringContains {
+        base: Operand,
+        sub: Operand,
+    },
+    StringInterp(Vec<MirStrPart>),
+    EnumTag(Operand),
+    VariantPayload {
+        base: Operand,
+        enum_name: String,
+        variant: String,
+        index: usize,
+    },
+    OptionVal(Operand),
+    ResultOkVal(Operand),
+    ResultErrVal(Operand),
+}
+
+#[derive(Debug, Clone)]
+pub enum MirStmt {
+    Assign(LocalId, Rvalue),
+    Call {
+        dst: Option<LocalId>,
+        callee: String,
+        args: Vec<Operand>,
+    },
+    ListPush {
+        list: Operand,
+        item: Operand,
+    },
+    Print(Operand, Type),
+    Panic(Operand),
+    Retain(LocalId),
+    Release(LocalId),
+}
+
+#[derive(Debug, Clone)]
+pub enum Terminator {
+    Goto(BlockId),
+    Branch {
+        cond: Operand,
+        then_bb: BlockId,
+        else_bb: BlockId,
+    },
+    Return(Option<Operand>),
+    Unreachable,
+}
+
+#[derive(Debug, Clone)]
+pub struct BasicBlock {
+    pub id: BlockId,
+    pub stmts: Vec<MirStmt>,
+    pub term: Terminator,
+}
+
+#[derive(Debug, Clone)]
+pub struct MirFn {
+    pub name: String,
+    pub params: Vec<(LocalId, Type)>,
+    pub ret: Type,
+    pub locals: Vec<MirLocal>,
+    pub blocks: Vec<BasicBlock>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MirProgram {
+    pub structs: HashMap<String, Vec<(String, Type)>>,
+    pub enums: HashMap<String, Vec<(String, Vec<Type>)>>,
+    pub functions: Vec<MirFn>,
+}
+
+pub fn is_refcounted(ty: &Type) -> bool {
+    matches!(ty, Type::String | Type::List(_))
+}

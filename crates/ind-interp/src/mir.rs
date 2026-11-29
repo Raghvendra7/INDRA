@@ -1,0 +1,358 @@
+//! MIR interpreter for IND-RA Core 0.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use ind_mir::{MirFn, MirProgram, MirStmt, MirStrPart, Operand, Rvalue, Terminator};
+use ind_syntax::ast::UnaryOp;
+
+use crate::{eval_binary, RuntimeError, Value};
+
+pub fn run_mir(program: &MirProgram, args: &[String]) -> Result<(), RuntimeError> {
+    let mut functions = HashMap::new();
+    for f in &program.functions {
+        functions.insert(f.name.clone(), f);
+    }
+    let main_fn = functions
+        .get("main")
+        .copied()
+        .ok_or_else(|| RuntimeError::err("missing `main` function"))?;
+    let interp = MirInterp {
+        program,
+        functions,
+        cli_args: args.to_vec(),
+    };
+    let _ = interp.call_fn(main_fn, Vec::new())?;
+    Ok(())
+}
+
+struct MirInterp<'a> {
+    program: &'a MirProgram,
+    functions: HashMap<String, &'a MirFn>,
+    cli_args: Vec<String>,
+}
+
+impl<'a> MirInterp<'a> {
+    fn call_fn(&self, func: &MirFn, args: Vec<Value>) -> Result<Value, RuntimeError> {
+        let mut locals = vec![Value::Unit; func.locals.len()];
+        for ((id, _), val) in func.params.iter().zip(args) {
+            locals[id.0] = val;
+        }
+        let mut bb = 0usize;
+        loop {
+            let block = &func.blocks[bb];
+            for stmt in &block.stmts {
+                match stmt {
+                    MirStmt::Assign(id, rval) => {
+                        locals[id.0] = self.eval_rvalue(rval, &locals)?;
+                    }
+                    MirStmt::Call { dst, callee, args } => {
+                        let arg_vals: Vec<Value> = args
+                            .iter()
+                            .map(|a| self.eval_op(a, &locals))
+                            .collect::<Result<_, _>>()?;
+                        let res = self.eval_call(callee, arg_vals)?;
+                        if let Some(d) = dst {
+                            locals[d.0] = res;
+                        }
+                    }
+                    MirStmt::ListPush { list, item } => {
+                        let lval = self.eval_op(list, &locals)?;
+                        let ival = self.eval_op(item, &locals)?;
+                        if let Value::List(l) = lval {
+                            l.borrow_mut().push(ival);
+                        } else {
+                            return Err(RuntimeError::err("`push` on non-List"));
+                        }
+                    }
+                    MirStmt::Print(op, _) => {
+                        let val = self.eval_op(op, &locals)?;
+                        println!("{val}");
+                    }
+                    MirStmt::Panic(op) => {
+                        let val = self.eval_op(op, &locals)?;
+                        return Err(RuntimeError::panic(val.to_string()));
+                    }
+                    MirStmt::Retain(_) | MirStmt::Release(_) => {}
+                }
+            }
+            match &block.term {
+                Terminator::Goto(next) => bb = next.0,
+                Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    let Value::Bool(b) = self.eval_op(cond, &locals)? else {
+                        return Err(RuntimeError::err("branch condition must be Bool"));
+                    };
+                    bb = if b { then_bb.0 } else { else_bb.0 };
+                }
+                Terminator::Return(op) => {
+                    return match op {
+                        Some(o) => self.eval_op(o, &locals),
+                        None => Ok(Value::Unit),
+                    };
+                }
+                Terminator::Unreachable => {
+                    return Err(RuntimeError::panic("entered unreachable code"));
+                }
+            }
+        }
+    }
+
+    fn eval_call(&self, callee: &str, arg_vals: Vec<Value>) -> Result<Value, RuntimeError> {
+        match callee {
+            "args" => {
+                let items = self.cli_args.iter().cloned().map(Value::String).collect();
+                Ok(Value::List(Rc::new(RefCell::new(items))))
+            }
+            "read_stdin" => {
+                use std::io::Read;
+                let mut buf = String::new();
+                Ok(match std::io::stdin().read_to_string(&mut buf) {
+                    Ok(_) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Ok".to_string(),
+                        payload: vec![Value::String(buf)],
+                    },
+                    Err(e) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String(e.to_string())],
+                    },
+                })
+            }
+            "read_file" => {
+                let Some(Value::String(path)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("`read_file` expects String path"));
+                };
+                Ok(match std::fs::read_to_string(path) {
+                    Ok(s) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Ok".to_string(),
+                        payload: vec![Value::String(s)],
+                    },
+                    Err(e) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String(e.to_string())],
+                    },
+                })
+            }
+            "write_file" => {
+                let (Some(Value::String(path)), Some(Value::String(content))) =
+                    (arg_vals.first(), arg_vals.get(1))
+                else {
+                    return Err(RuntimeError::err("`write_file` expects (String, String)"));
+                };
+                Ok(match std::fs::write(path, content) {
+                    Ok(()) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Ok".to_string(),
+                        payload: vec![Value::Unit],
+                    },
+                    Err(e) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String(e.to_string())],
+                    },
+                })
+            }
+            _ => {
+                let func = self
+                    .functions
+                    .get(callee)
+                    .copied()
+                    .ok_or_else(|| RuntimeError::err(format!("unknown function `{callee}`")))?;
+                self.call_fn(func, arg_vals)
+            }
+        }
+    }
+
+    fn eval_op(&self, op: &Operand, locals: &[Value]) -> Result<Value, RuntimeError> {
+        Ok(match op {
+            Operand::Copy(id) => locals[id.0].clone(),
+            Operand::Int(n) => Value::Int(*n),
+            Operand::Float(x) => Value::Float(*x),
+            Operand::Bool(b) => Value::Bool(*b),
+            Operand::Str(s) => Value::String(s.clone()),
+            Operand::Unit => Value::Unit,
+        })
+    }
+
+    fn eval_rvalue(&self, rval: &Rvalue, locals: &[Value]) -> Result<Value, RuntimeError> {
+        match rval {
+            Rvalue::Use(op) => self.eval_op(op, locals),
+            Rvalue::Unary(op, inner, _) => {
+                let v = self.eval_op(inner, locals)?;
+                match (op, v) {
+                    (UnaryOp::Neg, Value::Int(n)) => Ok(Value::Int(
+                        n.checked_neg()
+                            .ok_or_else(|| RuntimeError::panic("integer overflow"))?,
+                    )),
+                    (UnaryOp::Neg, Value::Float(x)) => Ok(Value::Float(-x)),
+                    (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
+                    _ => Err(RuntimeError::err("invalid unary operand")),
+                }
+            }
+            Rvalue::Binary {
+                op, left, right, ..
+            } => {
+                let l = self.eval_op(left, locals)?;
+                let r = self.eval_op(right, locals)?;
+                eval_binary(*op, l, r)
+            }
+            Rvalue::StructLit { name, fields } => {
+                let mut map = HashMap::with_capacity(fields.len());
+                for (k, v) in fields {
+                    map.insert(k.clone(), self.eval_op(v, locals)?);
+                }
+                Ok(Value::Struct {
+                    name: name.clone(),
+                    fields: map,
+                })
+            }
+            Rvalue::Field { base, field, .. } => {
+                let Value::Struct { fields, .. } = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("field access on non-struct"));
+                };
+                fields
+                    .get(field)
+                    .cloned()
+                    .ok_or_else(|| RuntimeError::err(format!("unknown field `{field}`")))
+            }
+            Rvalue::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+            } => {
+                let ps = payload
+                    .iter()
+                    .map(|p| self.eval_op(p, locals))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Value::Variant {
+                    enum_name: enum_name.clone(),
+                    variant: variant.clone(),
+                    payload: ps,
+                })
+            }
+            Rvalue::OptionSome(op, _) => Ok(Value::Variant {
+                enum_name: "Option".to_string(),
+                variant: "Some".to_string(),
+                payload: vec![self.eval_op(op, locals)?],
+            }),
+            Rvalue::OptionNone(_) => Ok(Value::Variant {
+                enum_name: "Option".to_string(),
+                variant: "None".to_string(),
+                payload: Vec::new(),
+            }),
+            Rvalue::ResultOk { val, .. } => Ok(Value::Variant {
+                enum_name: "Result".to_string(),
+                variant: "Ok".to_string(),
+                payload: vec![self.eval_op(val, locals)?],
+            }),
+            Rvalue::ResultErr { val, .. } => Ok(Value::Variant {
+                enum_name: "Result".to_string(),
+                variant: "Err".to_string(),
+                payload: vec![self.eval_op(val, locals)?],
+            }),
+            Rvalue::ListNew { items, .. } => {
+                let vals = items
+                    .iter()
+                    .map(|i| self.eval_op(i, locals))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Value::List(Rc::new(RefCell::new(vals))))
+            }
+            Rvalue::ListIndex { base, index } => {
+                let Value::List(list) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("index on non-List"));
+                };
+                let Value::Int(idx) = self.eval_op(index, locals)? else {
+                    return Err(RuntimeError::err("index must be Int"));
+                };
+                let borrowed = list.borrow();
+                if idx < 0 || (idx as usize) >= borrowed.len() {
+                    return Err(RuntimeError::panic(format!(
+                        "index out of bounds: index {idx}, len {}",
+                        borrowed.len()
+                    )));
+                }
+                Ok(borrowed[idx as usize].clone())
+            }
+            Rvalue::ListLen(base) => {
+                let Value::List(list) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("len on non-List"));
+                };
+                let len = list.borrow().len() as i64;
+                Ok(Value::Int(len))
+            }
+            Rvalue::StringLen(base) => {
+                let Value::String(s) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("len on non-String"));
+                };
+                Ok(Value::Int(s.len() as i64))
+            }
+            Rvalue::StringLines(base) => {
+                let Value::String(s) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("lines on non-String"));
+                };
+                let lines = s.lines().map(|l| Value::String(l.to_string())).collect();
+                Ok(Value::List(Rc::new(RefCell::new(lines))))
+            }
+            Rvalue::StringContains { base, sub } => {
+                let Value::String(s) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("contains on non-String"));
+                };
+                let Value::String(needle) = self.eval_op(sub, locals)? else {
+                    return Err(RuntimeError::err("contains arg must be String"));
+                };
+                Ok(Value::Bool(s.contains(needle.as_str())))
+            }
+            Rvalue::StringInterp(parts) => {
+                let mut out = String::new();
+                for p in parts {
+                    match p {
+                        MirStrPart::Text(t) => out.push_str(t),
+                        MirStrPart::Val(op, _) => {
+                            out.push_str(&self.eval_op(op, locals)?.to_string());
+                        }
+                    }
+                }
+                Ok(Value::String(out))
+            }
+            Rvalue::EnumTag(base) => {
+                let Value::Variant {
+                    enum_name, variant, ..
+                } = self.eval_op(base, locals)?
+                else {
+                    return Err(RuntimeError::err("EnumTag on non-Variant"));
+                };
+                let tag = match enum_name.as_str() {
+                    "Option" => i64::from(variant == "Some"),
+                    "Result" => i64::from(variant == "Err"),
+                    _ => self
+                        .program
+                        .enums
+                        .get(&enum_name)
+                        .and_then(|vs| vs.iter().position(|(vn, _)| vn == &variant))
+                        .unwrap_or(0) as i64,
+                };
+                Ok(Value::Int(tag))
+            }
+            Rvalue::VariantPayload { base, index, .. } => {
+                let Value::Variant { payload, .. } = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("VariantPayload on non-Variant"));
+                };
+                Ok(payload[*index].clone())
+            }
+            Rvalue::OptionVal(base) | Rvalue::ResultOkVal(base) | Rvalue::ResultErrVal(base) => {
+                let Value::Variant { payload, .. } = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("payload extract on non-Variant"));
+                };
+                Ok(payload[0].clone())
+            }
+        }
+    }
+}

@@ -81,7 +81,14 @@ fn main() {
 fn cmd_run(path: &str, prog_args: &[String]) {
     let src = read_source(path);
     let program = parse_source(path, &src);
-    if let Err(e) = ind_interp::run_with_args(&program, prog_args) {
+    let mir = match ind_mir::lower(&program) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+    };
+    if let Err(e) = ind_interp::run_mir(&mir, prog_args) {
         if e.is_panic {
             eprintln!("panic: {}", e.message);
             process::exit(101);
@@ -139,7 +146,14 @@ fn cmd_build(path: &str, exe: &str) {
         }
         process::exit(1);
     }
-    let c_src = match ind_cg_c::emit_c(&program) {
+    let mir = match ind_mir::lower(&program) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+    };
+    let c_src = match ind_cg_c::emit_c_mir(&mir) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: {e}");

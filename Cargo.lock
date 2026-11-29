@@ -6,6 +6,7 @@ version = 4
 name = "ind-cg-c"
 version = "0.0.1"
 dependencies = [
+ "ind-mir",
  "ind-syntax",
  "ind-types",
 ]
@@ -14,7 +15,16 @@ dependencies = [
 name = "ind-interp"
 version = "0.0.1"
 dependencies = [
+ "ind-mir",
  "ind-syntax",
+]
+
+[[package]]
+name = "ind-mir"
+version = "0.0.1"
+dependencies = [
+ "ind-syntax",
+ "ind-types",
 ]
 
 [[package]]
@@ -34,6 +44,7 @@ version = "0.0.1"
 dependencies = [
  "ind-cg-c",
  "ind-interp",
+ "ind-mir",
  "ind-syntax",
  "ind-types",
 ]

@@ -1,4 +1,7 @@
-//! Tree-walking interpreter for IND-RA Core 0.
+//! Interpreter for IND-RA Core 0 (AST and MIR).
+
+pub mod mir;
+pub use mir::run_mir;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};

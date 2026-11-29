@@ -6,3 +6,4 @@ edition = "2021"
 [dependencies]
 ind-syntax = { path = "../ind-syntax" }
 ind-types = { path = "../ind-types" }
+ind-mir = { path = "../ind-mir" }

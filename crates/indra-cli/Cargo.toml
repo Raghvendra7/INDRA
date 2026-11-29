@@ -10,5 +10,6 @@ path = "src/main.rs"
 [dependencies]
 ind-syntax = { path = "../ind-syntax" }
 ind-types = { path = "../ind-types" }
+ind-mir = { path = "../ind-mir" }
 ind-interp = { path = "../ind-interp" }
 ind-cg-c = { path = "../ind-cg-c" }
