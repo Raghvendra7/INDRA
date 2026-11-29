@@ -1,6 +1,5 @@
-# Replace @your-github-name. Changes to these paths need the owner's approval.
-/spec/                @your-github-name
-/tests/conformance/   @your-github-name
-/tests/diagnostics/   @your-github-name
-/decisions/           @your-github-name
-/AGENTS.md            @your-github-name
+# Changes to these paths require the owner's approval.
+/spec/                @Raghvendra7
+/tests/conformance/   @Raghvendra7
+/tests/diagnostics/   @Raghvendra7
+/decisions/           @Raghvendra7
