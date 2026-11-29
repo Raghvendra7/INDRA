@@ -172,9 +172,16 @@ impl Parser {
                 self.expect(TokenKind::Colon, "`:`")?;
                 self.parse_type()?
             };
+            let default = if *self.peek_kind() == TokenKind::Eq {
+                self.advance();
+                Some(self.parse_expr(true)?)
+            } else {
+                None
+            };
             params.push(Param {
                 name: pname,
                 ty,
+                default,
                 span: pspan,
             });
             self.skip_newlines();
@@ -538,8 +545,24 @@ impl Parser {
                 TokenKind::LParen if 15 >= min_bp => {
                     self.advance();
                     let mut args = Vec::new();
+                    let mut arg_names = Vec::new();
                     self.skip_newlines();
                     while *self.peek_kind() != TokenKind::RParen {
+                        let arg_name = if let TokenKind::Ident(n) = self.peek_kind().clone() {
+                            if matches!(
+                                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                                Some(TokenKind::Colon)
+                            ) {
+                                self.advance();
+                                self.advance();
+                                Some(n)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        arg_names.push(arg_name);
                         args.push(self.parse_expr(true)?);
                         self.skip_newlines();
                         if *self.peek_kind() == TokenKind::Comma {
@@ -554,6 +577,7 @@ impl Parser {
                     lhs = Expr::Call {
                         callee: Box::new(lhs),
                         args,
+                        arg_names,
                         span,
                     };
                     continue;
@@ -602,14 +626,22 @@ impl Parser {
                     Expr::Call {
                         callee,
                         mut args,
+                        mut arg_names,
                         span: _,
                     } => {
                         args.insert(0, lhs);
-                        Expr::Call { callee, args, span }
+                        arg_names.insert(0, None);
+                        Expr::Call {
+                            callee,
+                            args,
+                            arg_names,
+                            span,
+                        }
                     }
                     other => Expr::Call {
                         callee: Box::new(other),
                         args: vec![lhs],
+                        arg_names: vec![None],
                         span,
                     },
                 };

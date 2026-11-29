@@ -45,6 +45,7 @@ pub struct FnDef {
 pub struct Param {
     pub name: String,
     pub ty: TypeExpr,
+    pub default: Option<Expr>,
     pub span: Span,
 }
 
@@ -164,6 +165,7 @@ pub enum Expr {
     Call {
         callee: Box<Expr>,
         args: Vec<Expr>,
+        arg_names: Vec<Option<String>>,
         span: Span,
     },
     Field {

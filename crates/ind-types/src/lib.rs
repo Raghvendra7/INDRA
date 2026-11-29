@@ -52,6 +52,7 @@ impl fmt::Display for Type {
 #[derive(Debug, Clone)]
 struct FnSig {
     type_params: Vec<String>,
+    param_names: Vec<String>,
     params: Vec<Type>,
     ret: Type,
 }
@@ -213,6 +214,7 @@ impl Checker {
                         f.name.clone(),
                         FnSig {
                             type_params: f.type_params.clone(),
+                            param_names: f.params.iter().map(|p| p.name.clone()).collect(),
                             params,
                             ret,
                         },
@@ -239,6 +241,7 @@ impl Checker {
                             (imp.target.clone(), m.name.clone()),
                             FnSig {
                                 type_params: m.type_params.clone(),
+                                param_names: m.params.iter().map(|p| p.name.clone()).collect(),
                                 params,
                                 ret,
                             },
@@ -271,6 +274,7 @@ impl Checker {
         }
         .unwrap_or(FnSig {
             type_params: Vec::new(),
+            param_names: Vec::new(),
             params: Vec::new(),
             ret: Type::Unit,
         });
@@ -723,7 +727,12 @@ impl Checker {
                     | BinaryOp::Or => Type::Bool,
                 }
             }
-            Expr::Call { callee, args, span } => self.check_call(callee, args, *span),
+            Expr::Call {
+                callee,
+                args,
+                arg_names,
+                span,
+            } => self.check_call(callee, args, arg_names, *span),
             Expr::Block(b) => self.check_block(b),
             Expr::If {
                 cond,
@@ -786,7 +795,13 @@ impl Checker {
         }
     }
 
-    fn check_call(&mut self, callee: &Expr, args: &[Expr], span: Span) -> Type {
+    fn check_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        arg_names: &[Option<String>],
+        span: Span,
+    ) -> Type {
         let arg_tys: Vec<Type> = args.iter().map(|a| self.check_expr(a)).collect();
         match callee {
             Expr::Ident(name, cspan) => match name.as_str() {
@@ -860,15 +875,38 @@ impl Checker {
                         ));
                         return Type::Unknown;
                     };
+                    let mut ordered_tys = vec![Type::Unknown; sig.params.len()];
+                    let mut ordered_spans = vec![span; sig.params.len()];
+                    let mut pos_idx = 0usize;
+                    for (idx, actual) in arg_tys.iter().enumerate() {
+                        let slot = if let Some(Some(aname)) = arg_names.get(idx) {
+                            sig.param_names.iter().position(|pn| pn == aname)
+                        } else {
+                            let s = pos_idx;
+                            pos_idx += 1;
+                            if s < sig.params.len() {
+                                Some(s)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(s) = slot {
+                            ordered_tys[s] = actual.clone();
+                            ordered_spans[s] = args[idx].span();
+                        }
+                    }
                     let mut subst = HashMap::new();
                     if !sig.type_params.is_empty() {
-                        for (expected, actual) in sig.params.iter().zip(arg_tys.iter()) {
+                        for (expected, actual) in sig.params.iter().zip(ordered_tys.iter()) {
                             infer_subst(expected, actual, &mut subst);
                         }
                     }
                     for (idx, (expected, actual)) in
-                        sig.params.iter().zip(arg_tys.iter()).enumerate()
+                        sig.params.iter().zip(ordered_tys.iter()).enumerate()
                     {
+                        if *actual == Type::Unknown {
+                            continue;
+                        }
                         let concrete = if sig.type_params.is_empty() {
                             expected.clone()
                         } else {
@@ -878,7 +916,7 @@ impl Checker {
                             self.diags.push(Diagnostic::error(
                                 "E0002",
                                 format!("type mismatch: expected `{concrete}`, found `{actual}`"),
-                                args[idx].span(),
+                                ordered_spans[idx],
                             ));
                         }
                     }

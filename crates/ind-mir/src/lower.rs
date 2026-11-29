@@ -60,6 +60,7 @@ struct ProgramLowerer {
     type_param_scope: HashSet<String>,
     current_self: Option<Type>,
     fn_sigs: HashMap<String, (Vec<Type>, Type)>,
+    fn_params: HashMap<String, Vec<(String, Option<Expr>)>>,
     methods: HashMap<(String, String), (String, Vec<Type>, Type)>,
     generic_fns: HashMap<String, GenericFnDef>,
     instantiated_fn_names: RefCell<HashSet<String>>,
@@ -78,6 +79,7 @@ impl ProgramLowerer {
             type_param_scope: HashSet::new(),
             current_self: None,
             fn_sigs: HashMap::new(),
+            fn_params: HashMap::new(),
             methods: HashMap::new(),
             generic_fns: HashMap::new(),
             instantiated_fn_names: RefCell::new(HashSet::new()),
@@ -236,6 +238,13 @@ impl ProgramLowerer {
                     self.type_param_scope.clear();
                     if f.type_params.is_empty() {
                         self.fn_sigs.insert(f.name.clone(), (params, ret));
+                        self.fn_params.insert(
+                            f.name.clone(),
+                            f.params
+                                .iter()
+                                .map(|p| (p.name.clone(), p.default.clone()))
+                                .collect(),
+                        );
                     } else {
                         self.generic_fns
                             .insert(f.name.clone(), (f.clone(), params, ret));
@@ -1126,7 +1135,12 @@ impl<'a> FnLowerer<'a> {
                 );
                 Ok((Operand::Copy(id), res_ty))
             }
-            Expr::Call { callee, args, .. } => self.lower_call(callee, args, expected),
+            Expr::Call {
+                callee,
+                args,
+                arg_names,
+                ..
+            } => self.lower_call(callee, args, arg_names, expected),
             Expr::Block(b) => {
                 let (op, ty) = self.lower_block(b, expected)?;
                 Ok((op.unwrap_or(Operand::Unit), ty))
@@ -1192,6 +1206,7 @@ impl<'a> FnLowerer<'a> {
         &mut self,
         callee: &Expr,
         args: &[Expr],
+        arg_names: &[Option<String>],
         expected: Option<&Type>,
     ) -> Result<(Operand, Type), String> {
         match callee {
@@ -1366,10 +1381,41 @@ impl<'a> FnLowerer<'a> {
                         .get(name)
                         .cloned()
                         .ok_or_else(|| format!("unknown function `{name}`"))?;
-                    let mut arg_ops = Vec::with_capacity(args.len());
-                    for (i, arg) in args.iter().enumerate() {
-                        let (op, _) = self.lower_expr(arg, param_tys.get(i))?;
-                        arg_ops.push(op);
+                    let param_meta = self.prog.fn_params.get(name).cloned().unwrap_or_default();
+                    let mut arg_ops = Vec::with_capacity(param_tys.len());
+                    if arg_names.iter().any(|n| n.is_some()) || args.len() < param_tys.len() {
+                        let mut slots: Vec<Option<Expr>> = vec![None; param_tys.len()];
+                        let mut pos = 0usize;
+                        for (i, arg) in args.iter().enumerate() {
+                            if let Some(Some(aname)) = arg_names.get(i) {
+                                if let Some(idx) = param_meta.iter().position(|(pn, _)| pn == aname)
+                                {
+                                    slots[idx] = Some(arg.clone());
+                                }
+                            } else {
+                                if pos < param_tys.len() {
+                                    slots[pos] = Some(arg.clone());
+                                }
+                                pos += 1;
+                            }
+                        }
+                        for (i, (_, def)) in param_meta.iter().enumerate() {
+                            if slots[i].is_none() {
+                                slots[i] = def.clone();
+                            }
+                        }
+                        for (i, slot) in slots.into_iter().enumerate() {
+                            let expr = slot.ok_or_else(|| {
+                                format!("missing argument {} in call to `{name}`", i + 1)
+                            })?;
+                            let (op, _) = self.lower_expr(&expr, param_tys.get(i))?;
+                            arg_ops.push(op);
+                        }
+                    } else {
+                        for (i, arg) in args.iter().enumerate() {
+                            let (op, _) = self.lower_expr(arg, param_tys.get(i))?;
+                            arg_ops.push(op);
+                        }
                     }
                     if ret_ty == Type::Unit {
                         self.push_stmt(MirStmt::Call {

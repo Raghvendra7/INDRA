@@ -66,6 +66,10 @@ fn format_fn(out: &mut String, f: &FnDef) {
         } else {
             let _ = write!(out, "{}: ", p.name);
             format_type(out, &p.ty);
+            if let Some(def) = &p.default {
+                out.push_str(" = ");
+                format_expr(out, def, 0);
+            }
         }
     }
     out.push(')');
@@ -305,12 +309,20 @@ fn format_expr(out: &mut String, expr: &Expr, indent: usize) {
                 out.push(')');
             }
         }
-        Expr::Call { callee, args, .. } => {
+        Expr::Call {
+            callee,
+            args,
+            arg_names,
+            ..
+        } => {
             format_expr(out, callee, indent);
             out.push('(');
             for (i, arg) in args.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
+                }
+                if let Some(Some(name)) = arg_names.get(i) {
+                    let _ = write!(out, "{name}: ");
                 }
                 format_expr(out, arg, indent);
             }

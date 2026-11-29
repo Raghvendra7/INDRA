@@ -1,0 +1,16 @@
+fn connect(host: String, port: Int = 8080, tls: Bool = true): String {
+    "{host}:{port} tls={tls}"
+}
+
+#[test]
+fn test_named_and_defaults() {
+    assert(connect("localhost") == "localhost:8080 tls=true")
+    assert(connect("api.dev", port: 3000) == "api.dev:3000 tls=true")
+    assert(connect("api.dev", tls: false, port: 9000) == "api.dev:9000 tls=false")
+}
+
+fn main() {
+    print(connect("localhost"))
+    print(connect("api.dev", port: 3000))
+    print(connect("api.dev", tls: false, port: 9000))
+}
