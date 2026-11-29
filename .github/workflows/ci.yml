@@ -6,9 +6,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with: { components: "rustfmt, clippy" }
+        with:
+          components: "rustfmt, clippy"
+      - run: sudo apt-get update && sudo apt-get install -y clang
       - run: cargo fmt --check
-      - run: cargo clippy -- -D warnings
+      - run: cargo clippy --all-targets -- -D warnings
       - run: cargo build
       - run: cargo test
       - run: python3 tools/conformance.py --bin target/debug/indra
+      - run: python3 tools/conformance.py --bin target/debug/indra --mode build --suite conformance
