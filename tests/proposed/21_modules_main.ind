@@ -1,0 +1,14 @@
+import "21_modules_helper.ind"
+
+#[test]
+fn test_imported_dot() {
+    let a = Vec2 { x: 2, y: 3 }
+    let b = Vec2 { x: 4, y: 5 }
+    assert(dot(a, b) == 23)
+}
+
+fn main() {
+    let a = Vec2 { x: 2, y: 3 }
+    let b = Vec2 { x: 4, y: 5 }
+    print(dot(a, b))
+}

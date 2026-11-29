@@ -136,7 +136,7 @@ impl Checker {
                 Item::Enum(e) => {
                     self.enums.insert(e.name.clone(), Vec::new());
                 }
-                Item::Fn(_) => {}
+                Item::Fn(_) | Item::Import(_) => {}
             }
         }
         for item in &program.items {
@@ -165,6 +165,7 @@ impl Checker {
                         .unwrap_or(Type::Unit);
                     self.functions.insert(f.name.clone(), FnSig { params, ret });
                 }
+                Item::Import(_) => {}
             }
         }
     }

@@ -86,8 +86,7 @@ fn main() {
 }
 
 fn cmd_run(path: &str, prog_args: &[String]) {
-    let src = read_source(path);
-    let program = parse_source(path, &src);
+    let program = load_entry(path);
     let mir = match ind_mir::lower(&program) {
         Ok(m) => m,
         Err(e) => {
@@ -107,18 +106,22 @@ fn cmd_run(path: &str, prog_args: &[String]) {
 }
 
 fn cmd_check(path: &str, json: bool) {
-    let src = read_source(path);
-    let program = match ind_syntax::parse(&src) {
+    let program = match ind_syntax::load_program(std::path::Path::new(path)) {
         Ok(p) => p,
         Err(e) => {
             if json {
-                let d = ind_types::Diagnostic::error("E0000", e.message, e.span);
-                println!("{}", d.to_json(path));
-            } else {
+                let span = e.span.unwrap_or_else(|| {
+                    ind_syntax::Span::new(ind_syntax::Pos::new(1, 1), ind_syntax::Pos::new(1, 1))
+                });
+                let d = ind_types::Diagnostic::error("E0000", e.message, span);
+                println!("{}", d.to_json(&e.file));
+            } else if let Some(s) = e.span {
                 eprintln!(
-                    "{path}:{}:{}: error: {}",
-                    e.span.start.line, e.span.start.col, e.message
+                    "{}:{}:{}: error: {}",
+                    e.file, s.start.line, s.start.col, e.message
                 );
+            } else {
+                eprintln!("error: {}", e.message);
             }
             process::exit(1);
         }
@@ -141,8 +144,7 @@ fn cmd_check(path: &str, json: bool) {
 }
 
 fn cmd_build(path: &str, exe: &str) {
-    let src = read_source(path);
-    let program = parse_source(path, &src);
+    let program = load_entry(path);
     let diags = ind_types::check(&program);
     if !diags.is_empty() {
         for d in &diags {
@@ -213,8 +215,7 @@ fn cmd_fmt(path: &str, check_only: bool) {
 }
 
 fn cmd_test(path: &str) {
-    let src = read_source(path);
-    let program = parse_source(path, &src);
+    let program = load_entry(path);
     let diags = ind_types::check(&program);
     if !diags.is_empty() {
         for d in &diags {
@@ -257,6 +258,23 @@ fn cmd_test(path: &str) {
     println!("{passed} passed; {failed} failed");
     if failed > 0 {
         process::exit(1);
+    }
+}
+
+fn load_entry(path: &str) -> ind_syntax::Program {
+    match ind_syntax::load_program(std::path::Path::new(path)) {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(s) = e.span {
+                eprintln!(
+                    "{}:{}:{}: error: {}",
+                    e.file, s.start.line, s.start.col, e.message
+                );
+            } else {
+                eprintln!("error: {}", e.message);
+            }
+            process::exit(1);
+        }
     }
 }
 

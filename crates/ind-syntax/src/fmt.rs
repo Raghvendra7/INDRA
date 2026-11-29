@@ -20,6 +20,11 @@ pub fn format_program(program: &Program) -> String {
 
 fn format_item(out: &mut String, item: &Item) {
     match item {
+        Item::Import(imp) => {
+            out.push_str("import \"");
+            push_escaped_text(out, &imp.path);
+            out.push_str("\"\n");
+        }
         Item::Fn(f) => format_fn(out, f),
         Item::Struct(s) => format_struct(out, s),
         Item::Enum(e) => format_enum(out, e),

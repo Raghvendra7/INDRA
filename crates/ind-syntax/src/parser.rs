@@ -115,6 +115,7 @@ impl Parser {
                     break;
                 }
                 TokenKind::Fn => items.push(Item::Fn(self.parse_fn(is_test)?)),
+                TokenKind::Import if !is_test => items.push(Item::Import(self.parse_import()?)),
                 TokenKind::Struct if !is_test => items.push(Item::Struct(self.parse_struct()?)),
                 TokenKind::Enum if !is_test => items.push(Item::Enum(self.parse_enum()?)),
                 _ => {
@@ -126,6 +127,29 @@ impl Parser {
             }
         }
         Ok(Program { items })
+    }
+
+    fn parse_import(&mut self) -> Result<ImportDecl, SyntaxError> {
+        let start = self.expect(TokenKind::Import, "`import`")?.span;
+        let tok = self.advance();
+        match tok.kind {
+            TokenKind::String(parts) if parts.len() == 1 => {
+                if let StringPart::Text(path) = &parts[0] {
+                    return Ok(ImportDecl {
+                        path: path.clone(),
+                        span: start.merge(tok.span),
+                    });
+                }
+                Err(SyntaxError::new(
+                    "import path cannot contain interpolation",
+                    tok.span,
+                ))
+            }
+            _ => Err(SyntaxError::new(
+                "expected string literal path after `import`",
+                tok.span,
+            )),
+        }
     }
 
     fn parse_fn(&mut self, is_test: bool) -> Result<FnDef, SyntaxError> {

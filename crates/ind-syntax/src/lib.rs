@@ -11,6 +11,56 @@ pub use fmt::format_program;
 pub use parser::parse;
 pub use span::{Pos, Span, SyntaxError};
 
+#[derive(Debug, Clone)]
+pub struct LoadError {
+    pub file: String,
+    pub message: String,
+    pub span: Option<Span>,
+}
+
+pub fn load_program(entry: &std::path::Path) -> Result<Program, LoadError> {
+    let mut visited = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    load_recursive(entry, &mut visited, &mut items)?;
+    Ok(Program { items })
+}
+
+fn load_recursive(
+    path: &std::path::Path,
+    visited: &mut std::collections::HashSet<std::path::PathBuf>,
+    out_items: &mut Vec<ast::Item>,
+) -> Result<(), LoadError> {
+    let canon = std::fs::canonicalize(path).map_err(|e| LoadError {
+        file: path.display().to_string(),
+        message: format!("failed to read `{}`: {e}", path.display()),
+        span: None,
+    })?;
+    if !visited.insert(canon.clone()) {
+        return Ok(());
+    }
+    let src = std::fs::read_to_string(&canon).map_err(|e| LoadError {
+        file: path.display().to_string(),
+        message: format!("failed to read `{}`: {e}", path.display()),
+        span: None,
+    })?;
+    let prog = parse(&src).map_err(|e| LoadError {
+        file: path.display().to_string(),
+        message: e.message,
+        span: Some(e.span),
+    })?;
+    let parent = canon.parent().unwrap_or_else(|| std::path::Path::new("."));
+    for item in prog.items {
+        match item {
+            ast::Item::Import(imp) => {
+                let target = parent.join(&imp.path);
+                load_recursive(&target, visited, out_items)?;
+            }
+            other => out_items.push(other),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{format_program, parse};

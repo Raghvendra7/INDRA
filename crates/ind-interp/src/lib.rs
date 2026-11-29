@@ -154,7 +154,7 @@ pub fn run_with_args(program: &Program, args: &[String]) -> Result<(), RuntimeEr
                 }
                 enums.insert(e.name.clone(), e.clone());
             }
-            Item::Struct(_) => {}
+            Item::Struct(_) | Item::Import(_) => {}
         }
     }
 

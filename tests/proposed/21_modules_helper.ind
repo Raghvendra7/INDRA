@@ -1,0 +1,8 @@
+struct Vec2 {
+    x: Int,
+    y: Int,
+}
+
+fn dot(a: Vec2, b: Vec2): Int {
+    a.x * b.x + a.y * b.y
+}

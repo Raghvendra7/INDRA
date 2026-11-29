@@ -68,7 +68,7 @@ impl ProgramLowerer {
                 Item::Enum(e) => {
                     self.enums.insert(e.name.clone(), Vec::new());
                 }
-                Item::Fn(_) => {}
+                Item::Fn(_) | Item::Import(_) => {}
             }
         }
         for item in &program.items {
@@ -101,6 +101,7 @@ impl ProgramLowerer {
                         .unwrap_or(Type::Unit);
                     self.fn_sigs.insert(f.name.clone(), (params, ret));
                 }
+                Item::Import(_) => {}
             }
         }
     }
