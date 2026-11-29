@@ -65,6 +65,8 @@ pub fn check(program: &Program) -> Vec<Diagnostic> {
 
 struct Checker {
     functions: HashMap<String, FnSig>,
+    methods: HashMap<(String, String), FnSig>,
+    current_self: Option<Type>,
     structs: HashMap<String, HashMap<String, Type>>,
     struct_params: HashMap<String, Vec<String>>,
     enums: HashMap<String, Vec<(String, Vec<Type>)>>,
@@ -79,6 +81,8 @@ impl Checker {
     fn new() -> Self {
         Self {
             functions: HashMap::new(),
+            methods: HashMap::new(),
+            current_self: None,
             structs: HashMap::new(),
             struct_params: HashMap::new(),
             enums: HashMap::new(),
@@ -127,6 +131,7 @@ impl Checker {
                     Box::new(self.resolve_type(&args[0])),
                     Box::new(self.resolve_type(&args[1])),
                 ),
+                "Self" => self.current_self.clone().unwrap_or(Type::Unknown),
                 _ if self.type_param_scope.contains(name) => Type::Param(name.clone()),
                 _ if self.structs.contains_key(name) => {
                     if args.is_empty() {
@@ -171,7 +176,7 @@ impl Checker {
                     self.enum_params
                         .insert(e.name.clone(), e.type_params.clone());
                 }
-                Item::Fn(_) | Item::Import(_) => {}
+                Item::Fn(_) | Item::Import(_) | Item::Impl(_) => {}
             }
         }
         for item in &program.items {
@@ -214,20 +219,57 @@ impl Checker {
                     );
                 }
                 Item::Import(_) => {}
+                Item::Impl(imp) => {
+                    let self_ty = if self.structs.contains_key(&imp.target) {
+                        Type::Struct(imp.target.clone())
+                    } else if self.enums.contains_key(&imp.target) {
+                        Type::Enum(imp.target.clone())
+                    } else {
+                        Type::Unknown
+                    };
+                    self.current_self = Some(self_ty);
+                    for m in &imp.methods {
+                        let params = m.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
+                        let ret = m
+                            .ret_type
+                            .as_ref()
+                            .map(|t| self.resolve_type(t))
+                            .unwrap_or(Type::Unit);
+                        self.methods.insert(
+                            (imp.target.clone(), m.name.clone()),
+                            FnSig {
+                                type_params: m.type_params.clone(),
+                                params,
+                                ret,
+                            },
+                        );
+                    }
+                    self.current_self = None;
+                }
             }
         }
     }
 
     fn check_program(&mut self, program: &Program) {
         for item in &program.items {
-            if let Item::Fn(f) = item {
-                self.check_fn(f);
+            match item {
+                Item::Fn(f) => self.check_fn(f, None),
+                Item::Impl(imp) => {
+                    for m in &imp.methods {
+                        self.check_fn(m, Some(&imp.target));
+                    }
+                }
+                _ => {}
             }
         }
     }
 
-    fn check_fn(&mut self, f: &FnDef) {
-        let sig = self.functions.get(&f.name).cloned().unwrap_or(FnSig {
+    fn check_fn(&mut self, f: &FnDef, owner: Option<&str>) {
+        let sig = match owner {
+            Some(t) => self.methods.get(&(t.to_string(), f.name.clone())).cloned(),
+            None => self.functions.get(&f.name).cloned(),
+        }
+        .unwrap_or(FnSig {
             type_params: Vec::new(),
             params: Vec::new(),
             ret: Type::Unit,
@@ -896,6 +938,30 @@ impl Checker {
                         Type::Unit
                     }
                     (Type::Unknown, _) => Type::Unknown,
+                    (Type::Struct(ref tname), _) | (Type::Enum(ref tname), _) => {
+                        if let Some(sig) = self.methods.get(&(tname.clone(), name.clone())).cloned()
+                        {
+                            for (idx, (expected, actual)) in
+                                sig.params.iter().skip(1).zip(arg_tys.iter()).enumerate()
+                            {
+                                if !types_compatible(expected, actual) {
+                                    self.diags.push(Diagnostic::error(
+                                        "E0002",
+                                        format!("type mismatch: expected `{expected}`, found `{actual}`"),
+                                        args[idx].span(),
+                                    ));
+                                }
+                            }
+                            sig.ret
+                        } else {
+                            self.diags.push(Diagnostic::error(
+                                "E0001",
+                                format!("unknown method `{name}` on `{tname}`"),
+                                span,
+                            ));
+                            Type::Unknown
+                        }
+                    }
                     (other, _) => {
                         self.diags.push(Diagnostic::error(
                             "E0001",

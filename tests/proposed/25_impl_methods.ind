@@ -1,0 +1,28 @@
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+impl Point {
+    fn manhattan(self): Int {
+        self.x + self.y
+    }
+
+    fn scale(self, k: Int): Point {
+        Point { x: self.x * k, y: self.y * k }
+    }
+}
+
+#[test]
+fn test_impl_methods() {
+    let p = Point { x: 3, y: 4 }
+    assert(p.manhattan() == 7)
+    let q = p.scale(2)
+    assert(q.manhattan() == 14)
+}
+
+fn main() {
+    let p = Point { x: 3, y: 4 }
+    print(p.manhattan())
+    print(p.scale(2).manhattan())
+}

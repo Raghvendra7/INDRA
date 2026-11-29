@@ -13,6 +13,14 @@ pub enum Item {
     Fn(FnDef),
     Struct(StructDef),
     Enum(EnumDef),
+    Impl(ImplBlock),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImplBlock {
+    pub target: String,
+    pub methods: Vec<FnDef>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]

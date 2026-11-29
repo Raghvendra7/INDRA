@@ -118,6 +118,7 @@ impl Parser {
                 TokenKind::Import if !is_test => items.push(Item::Import(self.parse_import()?)),
                 TokenKind::Struct if !is_test => items.push(Item::Struct(self.parse_struct()?)),
                 TokenKind::Enum if !is_test => items.push(Item::Enum(self.parse_enum()?)),
+                TokenKind::Impl if !is_test => items.push(Item::Impl(self.parse_impl()?)),
                 _ => {
                     return Err(SyntaxError::new(
                         "expected top-level item (`fn`, `struct`, or `enum`)",
@@ -161,8 +162,16 @@ impl Parser {
         self.skip_newlines();
         while *self.peek_kind() != TokenKind::RParen {
             let (pname, pspan) = self.expect_ident("parameter name")?;
-            self.expect(TokenKind::Colon, "`:`")?;
-            let ty = self.parse_type()?;
+            let ty = if pname == "self" && *self.peek_kind() != TokenKind::Colon {
+                TypeExpr::Named {
+                    name: "Self".to_string(),
+                    args: Vec::new(),
+                    span: pspan,
+                }
+            } else {
+                self.expect(TokenKind::Colon, "`:`")?;
+                self.parse_type()?
+            };
             params.push(Param {
                 name: pname,
                 ty,
@@ -195,6 +204,27 @@ impl Parser {
             ret_type,
             body,
             span,
+        })
+    }
+
+    fn parse_impl(&mut self) -> Result<ImplBlock, SyntaxError> {
+        let start = self.expect(TokenKind::Impl, "`impl`")?.span;
+        let (target, _) = self.expect_ident("type name")?;
+        self.skip_newlines();
+        self.expect(TokenKind::LBrace, "`{`")?;
+        let mut methods = Vec::new();
+        loop {
+            self.skip_sep();
+            if matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                break;
+            }
+            methods.push(self.parse_fn(false)?);
+        }
+        let end = self.expect(TokenKind::RBrace, "`}`")?.span;
+        Ok(ImplBlock {
+            target,
+            methods,
+            span: start.merge(end),
         })
     }
 

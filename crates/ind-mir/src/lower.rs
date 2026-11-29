@@ -13,10 +13,27 @@ pub fn lower(program: &Program) -> Result<MirProgram, String> {
     lowerer.collect_items(program);
     let mut functions = Vec::new();
     for item in &program.items {
-        if let Item::Fn(f) = item {
-            if f.type_params.is_empty() {
+        match item {
+            Item::Fn(f) if f.type_params.is_empty() => {
                 functions.push(lowerer.lower_fn(f)?);
             }
+            Item::Impl(imp) => {
+                for m in &imp.methods {
+                    let (mangled, params, ret) = lowerer
+                        .methods
+                        .get(&(imp.target.clone(), m.name.clone()))
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            (
+                                format!("{}__{}", imp.target, m.name),
+                                Vec::new(),
+                                Type::Unit,
+                            )
+                        });
+                    functions.push(lowerer.lower_fn_inner(m, mangled, params, ret)?);
+                }
+            }
+            _ => {}
         }
     }
     functions.extend(lowerer.extra_fns.into_inner());
@@ -41,7 +58,9 @@ struct ProgramLowerer {
     generic_enums: HashMap<String, GenericEnumDef>,
     enum_inst_args: RefCell<HashMap<String, (String, Vec<Type>)>>,
     type_param_scope: HashSet<String>,
+    current_self: Option<Type>,
     fn_sigs: HashMap<String, (Vec<Type>, Type)>,
+    methods: HashMap<(String, String), (String, Vec<Type>, Type)>,
     generic_fns: HashMap<String, GenericFnDef>,
     instantiated_fn_names: RefCell<HashSet<String>>,
     extra_fns: RefCell<Vec<MirFn>>,
@@ -57,7 +76,9 @@ impl ProgramLowerer {
             generic_enums: HashMap::new(),
             enum_inst_args: RefCell::new(HashMap::new()),
             type_param_scope: HashSet::new(),
+            current_self: None,
             fn_sigs: HashMap::new(),
+            methods: HashMap::new(),
             generic_fns: HashMap::new(),
             instantiated_fn_names: RefCell::new(HashSet::new()),
             extra_fns: RefCell::new(Vec::new()),
@@ -121,6 +142,7 @@ impl ProgramLowerer {
                     Box::new(self.resolve_type(&args[0])),
                     Box::new(self.resolve_type(&args[1])),
                 ),
+                "Self" => self.current_self.clone().unwrap_or(Type::Unknown),
                 _ if self.type_param_scope.contains(name) => Type::Param(name.clone()),
                 _ if self.generic_structs.contains_key(name) => {
                     let resolved: Vec<Type> = args.iter().map(|a| self.resolve_type(a)).collect();
@@ -164,7 +186,7 @@ impl ProgramLowerer {
                             .insert(e.name.clone(), (e.type_params.clone(), Vec::new()));
                     }
                 }
-                Item::Fn(_) | Item::Import(_) => {}
+                Item::Fn(_) | Item::Import(_) | Item::Impl(_) => {}
             }
         }
         for item in &program.items {
@@ -220,6 +242,29 @@ impl ProgramLowerer {
                     }
                 }
                 Item::Import(_) => {}
+                Item::Impl(imp) => {
+                    let self_ty = if self.structs.borrow().contains_key(&imp.target) {
+                        Type::Struct(imp.target.clone())
+                    } else if self.enums.borrow().contains_key(&imp.target) {
+                        Type::Enum(imp.target.clone())
+                    } else {
+                        Type::Unknown
+                    };
+                    self.current_self = Some(self_ty);
+                    for m in &imp.methods {
+                        let params: Vec<Type> =
+                            m.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
+                        let ret = m
+                            .ret_type
+                            .as_ref()
+                            .map(|t| self.resolve_type(t))
+                            .unwrap_or(Type::Unit);
+                        let mangled = format!("{}__{}", imp.target, m.name);
+                        self.methods
+                            .insert((imp.target.clone(), m.name.clone()), (mangled, params, ret));
+                    }
+                    self.current_self = None;
+                }
             }
         }
     }
@@ -1440,6 +1485,43 @@ impl<'a> FnLowerer<'a> {
                             item: item_op,
                         });
                         Ok((Operand::Unit, Type::Unit))
+                    }
+                    (Type::Struct(tname), _) | (Type::Enum(tname), _) => {
+                        let Some((mangled, param_tys, ret_ty)) = self
+                            .prog
+                            .methods
+                            .get(&(tname.clone(), name.clone()))
+                            .cloned()
+                        else {
+                            return Err(format!("unknown method `{name}` on `{tname}`"));
+                        };
+                        let mut arg_ops = Vec::with_capacity(args.len() + 1);
+                        arg_ops.push(b_op);
+                        for (i, arg) in args.iter().enumerate() {
+                            let (op, _) = self.lower_expr(arg, param_tys.get(i + 1))?;
+                            arg_ops.push(op);
+                        }
+                        if ret_ty == Type::Unit {
+                            self.push_stmt(MirStmt::Call {
+                                dst: None,
+                                callee: mangled,
+                                args: arg_ops,
+                            });
+                            Ok((Operand::Unit, Type::Unit))
+                        } else {
+                            let id = self.alloc_local(None, ret_ty.clone());
+                            self.push_stmt(MirStmt::Call {
+                                dst: Some(id),
+                                callee: mangled,
+                                args: arg_ops,
+                            });
+                            if is_refcounted(&ret_ty) {
+                                if let Some(rc_top) = self.rc_scopes.last_mut() {
+                                    rc_top.push(id);
+                                }
+                            }
+                            Ok((Operand::Copy(id), ret_ty))
+                        }
                     }
                     _ => Err(format!("unknown method `{name}` in MIR lowering")),
                 }
