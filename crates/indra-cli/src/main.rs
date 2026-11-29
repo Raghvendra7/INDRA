@@ -7,17 +7,27 @@ use std::process::{self, Command};
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: indra <run|check|build|fmt> <file.ind>");
+        eprintln!("usage: indra <init|run|check|build|fmt|test> [args...]");
         process::exit(2);
     }
 
     match args[0].as_str() {
-        "run" => {
-            let Some(path) = args.get(1) else {
-                eprintln!("usage: indra run <file.ind> [args...]");
+        "init" => {
+            let Some(name) = args.get(1) else {
+                eprintln!("usage: indra init <project-name>");
                 process::exit(2);
             };
-            cmd_run(path, &args[2..]);
+            cmd_init(name);
+        }
+        "run" => {
+            if let Some(path) = args.get(1) {
+                cmd_run(path, &args[2..]);
+            } else if let Some(entry) = default_project_entry() {
+                cmd_run(&entry, &[]);
+            } else {
+                eprintln!("usage: indra run <file.ind> [args...]");
+                process::exit(2);
+            }
         }
         "check" => {
             let mut json = false;
@@ -72,11 +82,14 @@ fn main() {
             cmd_fmt(path, check_only);
         }
         "test" => {
-            let Some(path) = args.get(1) else {
+            if let Some(path) = args.get(1) {
+                cmd_test(path);
+            } else if let Some(entry) = default_project_entry() {
+                cmd_test(&entry);
+            } else {
                 eprintln!("usage: indra test <file.ind>");
                 process::exit(2);
-            };
-            cmd_test(path);
+            }
         }
         other => {
             eprintln!("indra: unknown subcommand `{other}`");
@@ -261,6 +274,45 @@ fn cmd_test(path: &str) {
     }
 }
 
+fn default_project_entry() -> Option<String> {
+    if std::path::Path::new("indra.toml").exists() && std::path::Path::new("src/main.ind").exists()
+    {
+        Some("src/main.ind".to_string())
+    } else {
+        None
+    }
+}
+
+fn cmd_init(name: &str) {
+    if let Err(e) = init_project(std::path::Path::new(name), name) {
+        eprintln!("indra: {e}");
+        process::exit(1);
+    }
+    println!("created IND-RA project `{name}`");
+}
+
+fn init_project(root: &std::path::Path, name: &str) -> Result<(), String> {
+    if root.exists() {
+        return Err(format!("directory `{}` already exists", root.display()));
+    }
+    let src_dir = root.join("src");
+    fs::create_dir_all(&src_dir)
+        .map_err(|e| format!("failed to create `{}`: {e}", src_dir.display()))?;
+
+    let toml =
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nentry = \"src/main.ind\"\n");
+    fs::write(root.join("indra.toml"), toml)
+        .map_err(|e| format!("failed to write indra.toml: {e}"))?;
+
+    let main_ind = "fn greet(who: String): String {\n    \"hello, {who}\"\n}\n\n#[test]\nfn test_greet() {\n    assert(greet(\"IND-RA\") == \"hello, IND-RA\")\n}\n\nfn main() {\n    \"IND-RA\" |> greet |> print\n}\n";
+    fs::write(src_dir.join("main.ind"), main_ind)
+        .map_err(|e| format!("failed to write src/main.ind: {e}"))?;
+
+    fs::write(root.join(".gitignore"), "a.out\ntarget/\n")
+        .map_err(|e| format!("failed to write .gitignore: {e}"))?;
+    Ok(())
+}
+
 fn load_entry(path: &str) -> ind_syntax::Program {
     match ind_syntax::load_program(std::path::Path::new(path)) {
         Ok(p) => p,
@@ -298,5 +350,24 @@ fn parse_source(path: &str, src: &str) -> ind_syntax::Program {
             );
             process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::init_project;
+    use std::fs;
+
+    #[test]
+    fn init_creates_valid_project_layout() {
+        let dir = std::env::temp_dir().join(format!("indra_init_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        init_project(&dir, "demo").expect("init_project");
+        assert!(dir.join("indra.toml").exists());
+        assert!(dir.join(".gitignore").exists());
+        let main_src = fs::read_to_string(dir.join("src/main.ind")).expect("read main.ind");
+        let prog = ind_syntax::parse(&main_src).expect("parse main.ind");
+        assert!(ind_types::check(&prog).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
