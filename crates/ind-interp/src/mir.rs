@@ -168,6 +168,42 @@ impl<'a> MirInterp<'a> {
                     },
                 })
             }
+            "env_var" => {
+                let Some(Value::String(key)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("`env_var` expects String"));
+                };
+                Ok(match std::env::var(key) {
+                    Ok(v) => Value::Variant {
+                        enum_name: "Option".to_string(),
+                        variant: "Some".to_string(),
+                        payload: vec![Value::String(v)],
+                    },
+                    Err(_) => Value::Variant {
+                        enum_name: "Option".to_string(),
+                        variant: "None".to_string(),
+                        payload: Vec::new(),
+                    },
+                })
+            }
+            "json_get" => {
+                let (Some(Value::String(json)), Some(Value::String(key))) =
+                    (arg_vals.first(), arg_vals.get(1))
+                else {
+                    return Err(RuntimeError::err("`json_get` expects (String, String)"));
+                };
+                Ok(match json_get_str(json, key) {
+                    Ok(v) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Ok".to_string(),
+                        payload: vec![Value::String(v)],
+                    },
+                    Err(e) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String(e)],
+                    },
+                })
+            }
             _ => {
                 let func = self
                     .functions
@@ -361,6 +397,48 @@ impl<'a> MirInterp<'a> {
                 };
                 Ok(payload[0].clone())
             }
+        }
+    }
+}
+
+fn json_get_str(json: &str, key: &str) -> Result<String, String> {
+    let needle = format!("\"{key}\"");
+    let Some(idx) = json.find(&needle) else {
+        return Err(format!("key `{key}` not found"));
+    };
+    let rest = json[idx + needle.len()..].trim_start();
+    let Some(after_colon) = rest.strip_prefix(':') else {
+        return Err("invalid json".to_string());
+    };
+    let val = after_colon.trim_start();
+    if let Some(after_q) = val.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = after_q.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return Ok(out),
+                '\\' => match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => out.push(other),
+                    None => return Err("unterminated string".to_string()),
+                },
+                other => out.push(other),
+            }
+        }
+        Err("unterminated string".to_string())
+    } else {
+        let raw: String = val
+            .chars()
+            .take_while(|c| !matches!(c, ',' | '}' | ']' | ' ' | '\n' | '\r' | '\t'))
+            .collect();
+        if raw.is_empty() {
+            Err("invalid json value".to_string())
+        } else {
+            Ok(raw)
         }
     }
 }

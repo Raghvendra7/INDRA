@@ -301,6 +301,21 @@ impl<'a> MirCodegen<'a> {
                         let _ = writeln!(out, "    {{ IndStr _err = NULL; if (ind_write_file({p}, {c}, &_err)) {{ {lname}.tag = 0; {lname}.ok = 0; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
                     }
                 }
+                "env_var" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let k = emit_op(&args[0]);
+                        let _ = writeln!(out, "    {{ const char* _ev = getenv(({k})->data); if (_ev) {{ {lname}.tag = 1; {lname}.val = ind_str_lit(_ev); }} else {{ {lname}.tag = 0; }} }}");
+                    }
+                }
+                "json_get" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let j = emit_op(&args[0]);
+                        let k = emit_op(&args[1]);
+                        let _ = writeln!(out, "    {{ IndStr _err = NULL; IndStr _ok = ind_json_get({j}, {k}, &_err); if (_ok) {{ {lname}.tag = 0; {lname}.ok = _ok; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
+                    }
+                }
                 _ => {
                     let arg_strs: Vec<String> = args.iter().map(emit_op).collect();
                     let call = format!("{}({})", c_fn_name(callee), arg_strs.join(", "));
@@ -574,6 +589,50 @@ static void ind_list_release(IndList l) {
         free(l->data);
         free(l);
     }
+}
+
+static IndStr ind_json_get(IndStr json, IndStr key, IndStr* out_err) {
+    size_t klen = key->len;
+    char* pat = (char*)malloc(klen + 3);
+    if (!pat) ind_panic("out of memory");
+    pat[0] = '"';
+    memcpy(pat + 1, key->data, klen);
+    pat[klen + 1] = '"';
+    pat[klen + 2] = '\0';
+    const char* found = strstr(json->data, pat);
+    free(pat);
+    if (!found) {
+        *out_err = ind_str_lit("key not found");
+        return NULL;
+    }
+    const char* p = found + klen + 2;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != ':') {
+        *out_err = ind_str_lit("invalid json");
+        return NULL;
+    }
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p == '"') {
+        p++;
+        const char* start = p;
+        while (*p && *p != '"') {
+            if (*p == '\\' && *(p + 1)) p += 2;
+            else p++;
+        }
+        if (*p != '"') {
+            *out_err = ind_str_lit("unterminated string");
+            return NULL;
+        }
+        return ind_str_slice(start, (size_t)(p - start));
+    }
+    const char* start = p;
+    while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') p++;
+    if (p == start) {
+        *out_err = ind_str_lit("invalid json value");
+        return NULL;
+    }
+    return ind_str_slice(start, (size_t)(p - start));
 }
 
 "#;

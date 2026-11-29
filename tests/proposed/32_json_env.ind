@@ -1,0 +1,30 @@
+fn parse_config(raw: String): Result<String, String> {
+    let host = json_get(raw, "host")?
+    let port = json_get(raw, "port")?
+    Ok("{host}:{port}")
+}
+
+#[test]
+fn test_json_and_env() {
+    let cfg = "{{\"host\": \"localhost\", \"port\": 8080, \"tls\": true}}"
+    match parse_config(cfg) {
+        Ok(s) => assert(s == "localhost:8080"),
+        Err(_) => assert(false),
+    }
+    match env_var("INDRA_NONEXISTENT_VAR_XYZ_999") {
+        Some(_) => assert(false),
+        None => assert(true),
+    }
+}
+
+fn main() {
+    let cfg = "{{\"host\": \"localhost\", \"port\": 8080}}"
+    match parse_config(cfg) {
+        Ok(s) => print(s),
+        Err(e) => print("err: {e}"),
+    }
+    match env_var("INDRA_NONEXISTENT_VAR_XYZ_999") {
+        Some(v) => print(v),
+        None => print("env missing"),
+    }
+}

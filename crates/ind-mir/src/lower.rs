@@ -1296,6 +1296,11 @@ impl<'a> FnLowerer<'a> {
                         _ => (None, Type::String),
                     };
                     let (op, ok_ty) = self.lower_expr(&args[0], ok_hint.as_ref())?;
+                    if let Operand::Copy(src) = &op {
+                        if is_refcounted(&ok_ty) {
+                            self.push_stmt(MirStmt::Retain(*src));
+                        }
+                    }
                     let res_ty = Type::Result(Box::new(ok_ty), Box::new(err_hint));
                     let id = self.assign_to_new_local(
                         Rvalue::ResultOk {
@@ -1312,6 +1317,11 @@ impl<'a> FnLowerer<'a> {
                         _ => (Type::Int, None),
                     };
                     let (op, err_ty) = self.lower_expr(&args[0], err_hint.as_ref())?;
+                    if let Operand::Copy(src) = &op {
+                        if is_refcounted(&err_ty) {
+                            self.push_stmt(MirStmt::Retain(*src));
+                        }
+                    }
                     let res_ty = Type::Result(Box::new(ok_hint), Box::new(err_ty));
                     let id = self.assign_to_new_local(
                         Rvalue::ResultErr {
@@ -1362,6 +1372,29 @@ impl<'a> FnLowerer<'a> {
                         dst: Some(id),
                         callee: name.clone(),
                         args: arg_ops,
+                    });
+                    Ok((Operand::Copy(id), ty))
+                }
+                "env_var" => {
+                    let (op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                    let ty = Type::Option(Box::new(Type::String));
+                    let id = self.alloc_local(None, ty.clone());
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "env_var".to_string(),
+                        args: vec![op],
+                    });
+                    Ok((Operand::Copy(id), ty))
+                }
+                "json_get" => {
+                    let (j_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                    let (k_op, _) = self.lower_expr(&args[1], Some(&Type::String))?;
+                    let ty = Type::Result(Box::new(Type::String), Box::new(Type::String));
+                    let id = self.alloc_local(None, ty.clone());
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "json_get".to_string(),
+                        args: vec![j_op, k_op],
                     });
                     Ok((Operand::Copy(id), ty))
                 }
