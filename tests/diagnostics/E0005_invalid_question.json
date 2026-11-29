@@ -1,0 +1,19 @@
+{
+  "code": "E0005",
+  "severity": "error",
+  "message": "cannot use `?` in function returning `()`",
+  "span": {
+    "file": "E0005_invalid_question.ind",
+    "start": [
+      6,
+      13
+    ],
+    "end": [
+      6,
+      22
+    ]
+  },
+  "causes": [],
+  "fixes": []
+}
+

@@ -1,0 +1,9 @@
+fn ok_val(): Result<Int, String> {
+    Ok(1)
+}
+
+fn main() {
+    let x = ok_val()?
+    print(x)
+}
+
