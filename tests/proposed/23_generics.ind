@@ -1,0 +1,36 @@
+struct Box<T> {
+    value: T,
+}
+
+enum Either<L, R> {
+    Left(L),
+    Right(R),
+}
+
+fn unwrap_box(b: Box<Int>): Int {
+    b.value
+}
+
+fn show_either(e: Either<Int, String>) {
+    match e {
+        Left(n) => print("left: {n}"),
+        Right(s) => print("right: {s}"),
+    }
+}
+
+#[test]
+fn test_generic_struct_and_enum() {
+    let b = Box { value: 42 }
+    assert(unwrap_box(b) == 42)
+    let b2 = Box { value: "hi" }
+    assert(b2.value == "hi")
+}
+
+fn main() {
+    let b = Box { value: 42 }
+    print(unwrap_box(b))
+    let e1: Either<Int, String> = Either.Left(7)
+    let e2: Either<Int, String> = Either.Right("ok")
+    show_either(e1)
+    show_either(e2)
+}

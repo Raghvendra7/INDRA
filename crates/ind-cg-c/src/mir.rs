@@ -56,7 +56,10 @@ impl<'a> MirCodegen<'a> {
             Type::Option(_) | Type::Result(_, _) => mangle_type(ty),
             Type::Struct(n) => format!("IndStruct_{n}"),
             Type::Enum(n) => format!("IndEnum_{n}"),
-            Type::Unknown => "int64_t".to_string(),
+            Type::Unknown
+            | Type::GenericStruct(_, _)
+            | Type::GenericEnum(_, _)
+            | Type::Param(_) => "int64_t".to_string(),
         }
     }
 

@@ -22,6 +22,9 @@ pub enum Type {
     Result(Box<Type>, Box<Type>),
     Struct(String),
     Enum(String),
+    GenericStruct(String, Vec<Type>),
+    GenericEnum(String, Vec<Type>),
+    Param(String),
     Unknown,
 }
 
@@ -36,7 +39,11 @@ impl fmt::Display for Type {
             Type::List(t) => write!(f, "List<{t}>"),
             Type::Option(t) => write!(f, "Option<{t}>"),
             Type::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
-            Type::Struct(n) | Type::Enum(n) => write!(f, "{n}"),
+            Type::Struct(n) | Type::Enum(n) | Type::Param(n) => write!(f, "{n}"),
+            Type::GenericStruct(n, args) | Type::GenericEnum(n, args) => {
+                let s: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                write!(f, "{n}<{}>", s.join(", "))
+            }
             Type::Unknown => write!(f, "_"),
         }
     }
@@ -58,7 +65,10 @@ pub fn check(program: &Program) -> Vec<Diagnostic> {
 struct Checker {
     functions: HashMap<String, FnSig>,
     structs: HashMap<String, HashMap<String, Type>>,
+    struct_params: HashMap<String, Vec<String>>,
     enums: HashMap<String, Vec<(String, Vec<Type>)>>,
+    enum_params: HashMap<String, Vec<String>>,
+    type_param_scope: HashSet<String>,
     scopes: Vec<HashMap<String, (Type, bool)>>,
     current_ret: Type,
     diags: Vec<Diagnostic>,
@@ -69,7 +79,10 @@ impl Checker {
         Self {
             functions: HashMap::new(),
             structs: HashMap::new(),
+            struct_params: HashMap::new(),
             enums: HashMap::new(),
+            enum_params: HashMap::new(),
+            type_param_scope: HashSet::new(),
             scopes: vec![HashMap::new()],
             current_ret: Type::Unit,
             diags: Vec::new(),
@@ -113,8 +126,25 @@ impl Checker {
                     Box::new(self.resolve_type(&args[0])),
                     Box::new(self.resolve_type(&args[1])),
                 ),
-                _ if self.structs.contains_key(name) => Type::Struct(name.clone()),
-                _ if self.enums.contains_key(name) => Type::Enum(name.clone()),
+                _ if self.type_param_scope.contains(name) => Type::Param(name.clone()),
+                _ if self.structs.contains_key(name) => {
+                    if args.is_empty() {
+                        Type::Struct(name.clone())
+                    } else {
+                        let resolved_args: Vec<Type> =
+                            args.iter().map(|a| self.resolve_type(a)).collect();
+                        Type::GenericStruct(name.clone(), resolved_args)
+                    }
+                }
+                _ if self.enums.contains_key(name) => {
+                    if args.is_empty() {
+                        Type::Enum(name.clone())
+                    } else {
+                        let resolved_args: Vec<Type> =
+                            args.iter().map(|a| self.resolve_type(a)).collect();
+                        Type::GenericEnum(name.clone(), resolved_args)
+                    }
+                }
                 _ => {
                     self.diags.push(Diagnostic::error(
                         "E0001",
@@ -132,9 +162,13 @@ impl Checker {
             match item {
                 Item::Struct(s) => {
                     self.structs.insert(s.name.clone(), HashMap::new());
+                    self.struct_params
+                        .insert(s.name.clone(), s.type_params.clone());
                 }
                 Item::Enum(e) => {
                     self.enums.insert(e.name.clone(), Vec::new());
+                    self.enum_params
+                        .insert(e.name.clone(), e.type_params.clone());
                 }
                 Item::Fn(_) | Item::Import(_) => {}
             }
@@ -142,18 +176,22 @@ impl Checker {
         for item in &program.items {
             match item {
                 Item::Struct(s) => {
+                    self.type_param_scope = s.type_params.iter().cloned().collect();
                     let mut fields = HashMap::new();
                     for f in &s.fields {
                         fields.insert(f.name.clone(), self.resolve_type(&f.ty));
                     }
+                    self.type_param_scope.clear();
                     self.structs.insert(s.name.clone(), fields);
                 }
                 Item::Enum(e) => {
+                    self.type_param_scope = e.type_params.iter().cloned().collect();
                     let mut variants = Vec::new();
                     for v in &e.variants {
                         let payload = v.payload.iter().map(|t| self.resolve_type(t)).collect();
                         variants.push((v.name.clone(), payload));
                     }
+                    self.type_param_scope.clear();
                     self.enums.insert(e.name.clone(), variants);
                 }
                 Item::Fn(f) => {
@@ -417,13 +455,19 @@ impl Checker {
                     ));
                     return Type::Unknown;
                 };
+                let tparams = self.struct_params.get(name).cloned().unwrap_or_default();
+                let mut subst = HashMap::new();
                 for (fname, fexpr) in fields {
                     let fty = self.check_expr(fexpr);
                     if let Some(expected) = def_fields.get(fname) {
-                        if !types_compatible(expected, &fty) {
+                        if !tparams.is_empty() {
+                            infer_subst(expected, &fty, &mut subst);
+                        }
+                        let concrete = substitute_type(expected, &subst);
+                        if !types_compatible(&concrete, &fty) {
                             self.diags.push(Diagnostic::error(
                                 "E0002",
-                                format!("type mismatch: expected `{expected}`, found `{fty}`"),
+                                format!("type mismatch: expected `{concrete}`, found `{fty}`"),
                                 fexpr.span(),
                             ));
                         }
@@ -435,13 +479,30 @@ impl Checker {
                         ));
                     }
                 }
-                Type::Struct(name.clone())
+                if tparams.is_empty() {
+                    Type::Struct(name.clone())
+                } else {
+                    let args = tparams
+                        .iter()
+                        .map(|tp| subst.get(tp).cloned().unwrap_or(Type::Unknown))
+                        .collect();
+                    Type::GenericStruct(name.clone(), args)
+                }
             }
             Expr::Field { base, name, span } => {
                 if let Expr::Ident(enum_name, _) = base.as_ref() {
                     if let Some(variants) = self.enums.get(enum_name) {
                         if variants.iter().any(|(vn, _)| vn == name) {
-                            return Type::Enum(enum_name.clone());
+                            let tparams =
+                                self.enum_params.get(enum_name).cloned().unwrap_or_default();
+                            if tparams.is_empty() {
+                                return Type::Enum(enum_name.clone());
+                            } else {
+                                return Type::GenericEnum(
+                                    enum_name.clone(),
+                                    vec![Type::Unknown; tparams.len()],
+                                );
+                            }
                         }
                     }
                 }
@@ -460,6 +521,22 @@ impl Checker {
                             ));
                             Type::Unknown
                         }),
+                    Type::GenericStruct(sname, args) => {
+                        let tparams = self.struct_params.get(&sname).cloned().unwrap_or_default();
+                        let subst: HashMap<String, Type> = tparams.into_iter().zip(args).collect();
+                        self.structs
+                            .get(&sname)
+                            .and_then(|fs| fs.get(name))
+                            .map(|t| substitute_type(t, &subst))
+                            .unwrap_or_else(|| {
+                                self.diags.push(Diagnostic::error(
+                                    "E0001",
+                                    format!("unknown field `{name}` on `{sname}`"),
+                                    *span,
+                                ));
+                                Type::Unknown
+                            })
+                    }
                     Type::Unknown => Type::Unknown,
                     other => {
                         self.diags.push(Diagnostic::error(
@@ -744,8 +821,22 @@ impl Checker {
             },
             Expr::Field { base, name, .. } => {
                 if let Expr::Ident(enum_name, _) = base.as_ref() {
-                    if self.enums.contains_key(enum_name) {
-                        return Type::Enum(enum_name.clone());
+                    if let Some(variants) = self.enums.get(enum_name).cloned() {
+                        let tparams = self.enum_params.get(enum_name).cloned().unwrap_or_default();
+                        if tparams.is_empty() {
+                            return Type::Enum(enum_name.clone());
+                        }
+                        let mut subst = HashMap::new();
+                        if let Some((_, ps)) = variants.iter().find(|(vn, _)| vn == name) {
+                            for (pty, aty) in ps.iter().zip(arg_tys.iter()) {
+                                infer_subst(pty, aty, &mut subst);
+                            }
+                        }
+                        let args = tparams
+                            .iter()
+                            .map(|tp| subst.get(tp).cloned().unwrap_or(Type::Unknown))
+                            .collect();
+                        return Type::GenericEnum(enum_name.clone(), args);
                     }
                 }
                 let bty = self.check_expr(base);
@@ -814,7 +905,7 @@ impl Checker {
     fn is_unit_variant(&self, name: &str, ty: &Type) -> bool {
         match ty {
             Type::Option(_) => name == "None",
-            Type::Enum(ename) => self
+            Type::Enum(ename) | Type::GenericEnum(ename, _) => self
                 .enums
                 .get(ename)
                 .is_some_and(|vs| vs.iter().any(|(vn, ps)| vn == name && ps.is_empty())),
@@ -833,6 +924,16 @@ impl Checker {
                 .and_then(|vs| vs.iter().find(|(vn, _)| vn == name))
                 .map(|(_, ps)| ps.clone())
                 .unwrap_or_default(),
+            Type::GenericEnum(ename, args) => {
+                let tparams = self.enum_params.get(ename).cloned().unwrap_or_default();
+                let subst: HashMap<String, Type> =
+                    tparams.into_iter().zip(args.iter().cloned()).collect();
+                self.enums
+                    .get(ename)
+                    .and_then(|vs| vs.iter().find(|(vn, _)| vn == name))
+                    .map(|(_, ps)| ps.iter().map(|t| substitute_type(t, &subst)).collect())
+                    .unwrap_or_default()
+            }
             _ => Vec::new(),
         }
     }
@@ -860,7 +961,7 @@ impl Checker {
             return;
         }
         let expected: Vec<String> = match ty {
-            Type::Enum(ename) => self
+            Type::Enum(ename) | Type::GenericEnum(ename, _) => self
                 .enums
                 .get(ename)
                 .map(|vs| vs.iter().map(|(vn, _)| vn.clone()).collect())
@@ -892,7 +993,61 @@ fn types_compatible(a: &Type, b: &Type) -> bool {
         (Type::Result(ok1, err1), Type::Result(ok2, err2)) => {
             types_compatible(ok1, ok2) && types_compatible(err1, err2)
         }
+        (Type::GenericStruct(n1, a1), Type::GenericStruct(n2, a2))
+        | (Type::GenericEnum(n1, a1), Type::GenericEnum(n2, a2)) => {
+            n1 == n2
+                && a1.len() == a2.len()
+                && a1
+                    .iter()
+                    .zip(a2.iter())
+                    .all(|(x, y)| types_compatible(x, y))
+        }
         _ => a == b,
+    }
+}
+
+fn substitute_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
+    match ty {
+        Type::Param(p) => subst.get(p).cloned().unwrap_or(Type::Unknown),
+        Type::List(t) => Type::List(Box::new(substitute_type(t, subst))),
+        Type::Option(t) => Type::Option(Box::new(substitute_type(t, subst))),
+        Type::Result(ok, err) => Type::Result(
+            Box::new(substitute_type(ok, subst)),
+            Box::new(substitute_type(err, subst)),
+        ),
+        Type::GenericStruct(n, args) => Type::GenericStruct(
+            n.clone(),
+            args.iter().map(|a| substitute_type(a, subst)).collect(),
+        ),
+        Type::GenericEnum(n, args) => Type::GenericEnum(
+            n.clone(),
+            args.iter().map(|a| substitute_type(a, subst)).collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn infer_subst(pat: &Type, actual: &Type, subst: &mut HashMap<String, Type>) {
+    match (pat, actual) {
+        (Type::Param(p), _) => {
+            subst.entry(p.clone()).or_insert_with(|| actual.clone());
+        }
+        (Type::List(p), Type::List(a)) | (Type::Option(p), Type::Option(a)) => {
+            infer_subst(p, a, subst);
+        }
+        (Type::Result(po, pe), Type::Result(ao, ae)) => {
+            infer_subst(po, ao, subst);
+            infer_subst(pe, ae, subst);
+        }
+        (Type::GenericStruct(pn, pa), Type::GenericStruct(an, aa))
+        | (Type::GenericEnum(pn, pa), Type::GenericEnum(an, aa))
+            if pn == an =>
+        {
+            for (p, a) in pa.iter().zip(aa.iter()) {
+                infer_subst(p, a, subst);
+            }
+        }
+        _ => {}
     }
 }
 

@@ -53,8 +53,24 @@ fn format_fn(out: &mut String, f: &FnDef) {
     out.push('\n');
 }
 
+fn format_type_params(out: &mut String, params: &[String]) {
+    if params.is_empty() {
+        return;
+    }
+    out.push('<');
+    for (i, p) in params.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(p);
+    }
+    out.push('>');
+}
+
 fn format_struct(out: &mut String, s: &StructDef) {
-    let _ = writeln!(out, "struct {} {{", s.name);
+    let _ = write!(out, "struct {}", s.name);
+    format_type_params(out, &s.type_params);
+    out.push_str(" {\n");
     for f in &s.fields {
         let _ = write!(out, "    {}: ", f.name);
         format_type(out, &f.ty);
@@ -64,7 +80,9 @@ fn format_struct(out: &mut String, s: &StructDef) {
 }
 
 fn format_enum(out: &mut String, e: &EnumDef) {
-    let _ = writeln!(out, "enum {} {{", e.name);
+    let _ = write!(out, "enum {}", e.name);
+    format_type_params(out, &e.type_params);
+    out.push_str(" {\n");
     for v in &e.variants {
         let _ = write!(out, "    {}", v.name);
         if !v.payload.is_empty() {

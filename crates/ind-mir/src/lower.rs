@@ -1,6 +1,7 @@
 //! Lowering from IND-RA AST to MIR.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use ind_syntax::ast::*;
 use ind_types::Type;
@@ -17,25 +18,73 @@ pub fn lower(program: &Program) -> Result<MirProgram, String> {
         }
     }
     Ok(MirProgram {
-        structs: lowerer.structs,
-        enums: lowerer.enums,
+        structs: lowerer.structs.into_inner(),
+        enums: lowerer.enums.into_inner(),
         functions,
     })
 }
 
+type StructFields = Vec<(String, Type)>;
+type GenericStructDef = (Vec<String>, StructFields);
+type EnumVariants = Vec<(String, Vec<Type>)>;
+type GenericEnumDef = (Vec<String>, EnumVariants);
+
 struct ProgramLowerer {
-    structs: HashMap<String, Vec<(String, Type)>>,
-    enums: HashMap<String, Vec<(String, Vec<Type>)>>,
+    structs: RefCell<HashMap<String, StructFields>>,
+    generic_structs: HashMap<String, GenericStructDef>,
+    enums: RefCell<HashMap<String, EnumVariants>>,
+    generic_enums: HashMap<String, GenericEnumDef>,
+    type_param_scope: HashSet<String>,
     fn_sigs: HashMap<String, (Vec<Type>, Type)>,
 }
 
 impl ProgramLowerer {
     fn new() -> Self {
         Self {
-            structs: HashMap::new(),
-            enums: HashMap::new(),
+            structs: RefCell::new(HashMap::new()),
+            generic_structs: HashMap::new(),
+            enums: RefCell::new(HashMap::new()),
+            generic_enums: HashMap::new(),
+            type_param_scope: HashSet::new(),
             fn_sigs: HashMap::new(),
         }
+    }
+
+    fn instantiate_struct(&self, name: &str, args: &[Type]) -> String {
+        let mangled = mangle_inst(name, args);
+        if !self.structs.borrow().contains_key(&mangled) {
+            if let Some((tparams, fields)) = self.generic_structs.get(name) {
+                let subst: HashMap<String, Type> =
+                    tparams.iter().cloned().zip(args.iter().cloned()).collect();
+                let concrete: Vec<(String, Type)> = fields
+                    .iter()
+                    .map(|(fnm, fty)| (fnm.clone(), subst_type(fty, &subst)))
+                    .collect();
+                self.structs.borrow_mut().insert(mangled.clone(), concrete);
+            }
+        }
+        mangled
+    }
+
+    fn instantiate_enum(&self, name: &str, args: &[Type]) -> String {
+        let mangled = mangle_inst(name, args);
+        if !self.enums.borrow().contains_key(&mangled) {
+            if let Some((tparams, variants)) = self.generic_enums.get(name) {
+                let subst: HashMap<String, Type> =
+                    tparams.iter().cloned().zip(args.iter().cloned()).collect();
+                let concrete: Vec<(String, Vec<Type>)> = variants
+                    .iter()
+                    .map(|(vnm, ps)| {
+                        (
+                            vnm.clone(),
+                            ps.iter().map(|t| subst_type(t, &subst)).collect(),
+                        )
+                    })
+                    .collect();
+                self.enums.borrow_mut().insert(mangled.clone(), concrete);
+            }
+        }
+        mangled
     }
 
     fn resolve_type(&self, te: &TypeExpr) -> Type {
@@ -52,8 +101,17 @@ impl ProgramLowerer {
                     Box::new(self.resolve_type(&args[0])),
                     Box::new(self.resolve_type(&args[1])),
                 ),
-                _ if self.structs.contains_key(name) => Type::Struct(name.clone()),
-                _ if self.enums.contains_key(name) => Type::Enum(name.clone()),
+                _ if self.type_param_scope.contains(name) => Type::Param(name.clone()),
+                _ if self.generic_structs.contains_key(name) => {
+                    let resolved: Vec<Type> = args.iter().map(|a| self.resolve_type(a)).collect();
+                    Type::Struct(self.instantiate_struct(name, &resolved))
+                }
+                _ if self.generic_enums.contains_key(name) => {
+                    let resolved: Vec<Type> = args.iter().map(|a| self.resolve_type(a)).collect();
+                    Type::Enum(self.instantiate_enum(name, &resolved))
+                }
+                _ if self.structs.borrow().contains_key(name) => Type::Struct(name.clone()),
+                _ if self.enums.borrow().contains_key(name) => Type::Enum(name.clone()),
                 _ => Type::Unknown,
             },
         }
@@ -63,10 +121,20 @@ impl ProgramLowerer {
         for item in &program.items {
             match item {
                 Item::Struct(s) => {
-                    self.structs.insert(s.name.clone(), Vec::new());
+                    if s.type_params.is_empty() {
+                        self.structs.borrow_mut().insert(s.name.clone(), Vec::new());
+                    } else {
+                        self.generic_structs
+                            .insert(s.name.clone(), (s.type_params.clone(), Vec::new()));
+                    }
                 }
                 Item::Enum(e) => {
-                    self.enums.insert(e.name.clone(), Vec::new());
+                    if e.type_params.is_empty() {
+                        self.enums.borrow_mut().insert(e.name.clone(), Vec::new());
+                    } else {
+                        self.generic_enums
+                            .insert(e.name.clone(), (e.type_params.clone(), Vec::new()));
+                    }
                 }
                 Item::Fn(_) | Item::Import(_) => {}
             }
@@ -74,14 +142,22 @@ impl ProgramLowerer {
         for item in &program.items {
             match item {
                 Item::Struct(s) => {
+                    self.type_param_scope = s.type_params.iter().cloned().collect();
                     let fields = s
                         .fields
                         .iter()
                         .map(|f| (f.name.clone(), self.resolve_type(&f.ty)))
                         .collect();
-                    self.structs.insert(s.name.clone(), fields);
+                    self.type_param_scope.clear();
+                    if s.type_params.is_empty() {
+                        self.structs.borrow_mut().insert(s.name.clone(), fields);
+                    } else {
+                        self.generic_structs
+                            .insert(s.name.clone(), (s.type_params.clone(), fields));
+                    }
                 }
                 Item::Enum(e) => {
+                    self.type_param_scope = e.type_params.iter().cloned().collect();
                     let variants = e
                         .variants
                         .iter()
@@ -90,7 +166,13 @@ impl ProgramLowerer {
                             (v.name.clone(), ps)
                         })
                         .collect();
-                    self.enums.insert(e.name.clone(), variants);
+                    self.type_param_scope.clear();
+                    if e.type_params.is_empty() {
+                        self.enums.borrow_mut().insert(e.name.clone(), variants);
+                    } else {
+                        self.generic_enums
+                            .insert(e.name.clone(), (e.type_params.clone(), variants));
+                    }
                 }
                 Item::Fn(f) => {
                     let params = f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
@@ -671,7 +753,38 @@ impl<'a> FnLowerer<'a> {
                 Ok((Operand::Copy(id), list_ty))
             }
             Expr::StructLit { name, fields, .. } => {
-                let sfields = self.prog.structs.get(name).cloned().unwrap_or_default();
+                if let Some((tparams, gfields)) = self.prog.generic_structs.get(name) {
+                    let mut subst = HashMap::new();
+                    let mut fops = Vec::with_capacity(fields.len());
+                    for (fname, fexpr) in fields {
+                        let (op, fty) = self.lower_expr(fexpr, None)?;
+                        if let Some((_, pty)) = gfields.iter().find(|(n, _)| n == fname) {
+                            infer_subst_mir(pty, &fty, &mut subst);
+                        }
+                        fops.push((fname.clone(), op));
+                    }
+                    let args: Vec<Type> = tparams
+                        .iter()
+                        .map(|tp| subst.get(tp).cloned().unwrap_or(Type::Int))
+                        .collect();
+                    let mangled = self.prog.instantiate_struct(name, &args);
+                    let ty = Type::Struct(mangled.clone());
+                    let id = self.assign_to_new_local(
+                        Rvalue::StructLit {
+                            name: mangled,
+                            fields: fops,
+                        },
+                        ty.clone(),
+                    );
+                    return Ok((Operand::Copy(id), ty));
+                }
+                let sfields = self
+                    .prog
+                    .structs
+                    .borrow()
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_default();
                 let mut fops = Vec::with_capacity(fields.len());
                 for (fname, fexpr) in fields {
                     let fty = sfields
@@ -693,7 +806,23 @@ impl<'a> FnLowerer<'a> {
             }
             Expr::Field { base, name, .. } => {
                 if let Expr::Ident(enum_name, _) = base.as_ref() {
-                    if self.prog.enums.contains_key(enum_name) {
+                    if self.prog.generic_enums.contains_key(enum_name) {
+                        let mangled = match expected {
+                            Some(Type::Enum(m)) => m.clone(),
+                            _ => enum_name.clone(),
+                        };
+                        let ty = Type::Enum(mangled.clone());
+                        let id = self.assign_to_new_local(
+                            Rvalue::EnumVariant {
+                                enum_name: mangled,
+                                variant: name.clone(),
+                                payload: Vec::new(),
+                            },
+                            ty.clone(),
+                        );
+                        return Ok((Operand::Copy(id), ty));
+                    }
+                    if self.prog.enums.borrow().contains_key(enum_name) {
                         let ty = Type::Enum(enum_name.clone());
                         let id = self.assign_to_new_local(
                             Rvalue::EnumVariant {
@@ -713,6 +842,7 @@ impl<'a> FnLowerer<'a> {
                 let fty = self
                     .prog
                     .structs
+                    .borrow()
                     .get(&sname)
                     .and_then(|fs| fs.iter().find(|(n, _)| n == name))
                     .map(|(_, t)| t.clone())
@@ -1081,7 +1211,40 @@ impl<'a> FnLowerer<'a> {
             },
             Expr::Field { base, name, .. } => {
                 if let Expr::Ident(enum_name, _) = base.as_ref() {
-                    if let Some(variants) = self.prog.enums.get(enum_name).cloned() {
+                    if self.prog.generic_enums.contains_key(enum_name) {
+                        let mangled = match expected {
+                            Some(Type::Enum(m)) => m.clone(),
+                            _ => enum_name.clone(),
+                        };
+                        let variants = self
+                            .prog
+                            .enums
+                            .borrow()
+                            .get(&mangled)
+                            .cloned()
+                            .unwrap_or_default();
+                        let ps = variants
+                            .iter()
+                            .find(|(vn, _)| vn == name)
+                            .map(|(_, ps)| ps.clone())
+                            .unwrap_or_default();
+                        let mut arg_ops = Vec::with_capacity(args.len());
+                        for (i, arg) in args.iter().enumerate() {
+                            let (op, _) = self.lower_expr(arg, ps.get(i))?;
+                            arg_ops.push(op);
+                        }
+                        let ty = Type::Enum(mangled.clone());
+                        let id = self.assign_to_new_local(
+                            Rvalue::EnumVariant {
+                                enum_name: mangled,
+                                variant: name.clone(),
+                                payload: arg_ops,
+                            },
+                            ty.clone(),
+                        );
+                        return Ok((Operand::Copy(id), ty));
+                    }
+                    if let Some(variants) = self.prog.enums.borrow().get(enum_name).cloned() {
                         let ps = variants
                             .iter()
                             .find(|(vn, _)| vn == name)
@@ -1254,7 +1417,7 @@ impl<'a> FnLowerer<'a> {
             Pattern::Ident(name, _) => {
                 let target_tag = match sty {
                     Type::Option(_) if name == "None" => Some(0),
-                    Type::Enum(ename) => self.prog.enums.get(ename).and_then(|vs| {
+                    Type::Enum(ename) => self.prog.enums.borrow().get(ename).and_then(|vs| {
                         vs.iter()
                             .position(|(vn, ps)| vn == name && ps.is_empty())
                             .map(|i| i as i64)
@@ -1285,6 +1448,7 @@ impl<'a> FnLowerer<'a> {
                     Type::Enum(ename) => self
                         .prog
                         .enums
+                        .borrow()
                         .get(ename)
                         .and_then(|vs| vs.iter().position(|(vn, _)| vn == name))
                         .unwrap_or(0) as i64,
@@ -1308,14 +1472,16 @@ impl<'a> FnLowerer<'a> {
     fn lower_pattern_bindings(&mut self, s_op: &Operand, sty: &Type, pat: &Pattern) {
         match pat {
             Pattern::Ident(name, _) => {
-                let is_unit =
-                    match sty {
-                        Type::Option(_) => name == "None",
-                        Type::Enum(ename) => self.prog.enums.get(ename).is_some_and(|vs| {
-                            vs.iter().any(|(vn, ps)| vn == name && ps.is_empty())
-                        }),
-                        _ => false,
-                    };
+                let is_unit = match sty {
+                    Type::Option(_) => name == "None",
+                    Type::Enum(ename) => self
+                        .prog
+                        .enums
+                        .borrow()
+                        .get(ename)
+                        .is_some_and(|vs| vs.iter().any(|(vn, ps)| vn == name && ps.is_empty())),
+                    _ => false,
+                };
                 if !is_unit {
                     let id = self.alloc_local(Some(name.clone()), sty.clone());
                     self.push_stmt(MirStmt::Assign(id, Rvalue::Use(s_op.clone())));
@@ -1352,6 +1518,7 @@ impl<'a> FnLowerer<'a> {
                     if let Some(ps) = self
                         .prog
                         .enums
+                        .borrow()
                         .get(ename)
                         .and_then(|vs| vs.iter().find(|(vn, _)| vn == name))
                         .map(|(_, ps)| ps.clone())
@@ -1376,5 +1543,55 @@ impl<'a> FnLowerer<'a> {
             },
             _ => {}
         }
+    }
+}
+
+fn mangle_type_arg(ty: &Type) -> String {
+    match ty {
+        Type::Int => "Int".to_string(),
+        Type::Float => "Float".to_string(),
+        Type::Bool => "Bool".to_string(),
+        Type::String => "String".to_string(),
+        Type::Unit => "Unit".to_string(),
+        Type::List(t) => format!("List_{}", mangle_type_arg(t)),
+        Type::Option(t) => format!("Option_{}", mangle_type_arg(t)),
+        Type::Result(o, e) => format!("Result_{}_{}", mangle_type_arg(o), mangle_type_arg(e)),
+        Type::Struct(n) | Type::Enum(n) | Type::Param(n) => n.clone(),
+        Type::GenericStruct(n, a) | Type::GenericEnum(n, a) => mangle_inst(n, a),
+        Type::Unknown => "Unknown".to_string(),
+    }
+}
+
+fn mangle_inst(name: &str, args: &[Type]) -> String {
+    let parts: Vec<String> = args.iter().map(mangle_type_arg).collect();
+    format!("{name}__{}", parts.join("_"))
+}
+
+fn subst_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
+    match ty {
+        Type::Param(p) => subst.get(p).cloned().unwrap_or(Type::Unknown),
+        Type::List(t) => Type::List(Box::new(subst_type(t, subst))),
+        Type::Option(t) => Type::Option(Box::new(subst_type(t, subst))),
+        Type::Result(o, e) => Type::Result(
+            Box::new(subst_type(o, subst)),
+            Box::new(subst_type(e, subst)),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn infer_subst_mir(pat: &Type, actual: &Type, subst: &mut HashMap<String, Type>) {
+    match (pat, actual) {
+        (Type::Param(p), _) => {
+            subst.entry(p.clone()).or_insert_with(|| actual.clone());
+        }
+        (Type::List(p), Type::List(a)) | (Type::Option(p), Type::Option(a)) => {
+            infer_subst_mir(p, a, subst);
+        }
+        (Type::Result(po, pe), Type::Result(ao, ae)) => {
+            infer_subst_mir(po, ao, subst);
+            infer_subst_mir(pe, ae, subst);
+        }
+        _ => {}
     }
 }

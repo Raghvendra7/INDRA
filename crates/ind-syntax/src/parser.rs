@@ -196,9 +196,31 @@ impl Parser {
         })
     }
 
+    fn parse_type_params(&mut self) -> Result<Vec<String>, SyntaxError> {
+        let mut params = Vec::new();
+        if *self.peek_kind() == TokenKind::Lt {
+            self.advance();
+            self.skip_newlines();
+            while *self.peek_kind() != TokenKind::Gt {
+                let (tp, _) = self.expect_ident("type parameter")?;
+                params.push(tp);
+                self.skip_newlines();
+                if *self.peek_kind() == TokenKind::Comma {
+                    self.advance();
+                    self.skip_newlines();
+                } else {
+                    break;
+                }
+            }
+            self.expect(TokenKind::Gt, "`>`")?;
+        }
+        Ok(params)
+    }
+
     fn parse_struct(&mut self) -> Result<StructDef, SyntaxError> {
         let start = self.expect(TokenKind::Struct, "`struct`")?.span;
         let (name, _) = self.expect_ident("struct name")?;
+        let type_params = self.parse_type_params()?;
         self.skip_newlines();
         self.expect(TokenKind::LBrace, "`{`")?;
         let mut fields = Vec::new();
@@ -223,6 +245,7 @@ impl Parser {
         let end = self.expect(TokenKind::RBrace, "`}`")?.span;
         Ok(StructDef {
             name,
+            type_params,
             fields,
             span: start.merge(end),
         })
@@ -231,6 +254,7 @@ impl Parser {
     fn parse_enum(&mut self) -> Result<EnumDef, SyntaxError> {
         let start = self.expect(TokenKind::Enum, "`enum`")?.span;
         let (name, _) = self.expect_ident("enum name")?;
+        let type_params = self.parse_type_params()?;
         self.skip_newlines();
         self.expect(TokenKind::LBrace, "`{`")?;
         let mut variants = Vec::new();
@@ -270,6 +294,7 @@ impl Parser {
         let end = self.expect(TokenKind::RBrace, "`}`")?.span;
         Ok(EnumDef {
             name,
+            type_params,
             variants,
             span: start.merge(end),
         })
