@@ -409,4 +409,71 @@ mod tests {
         assert!(ind_types::check(&prog).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn all_proposed_tests_pass_run_and_build() {
+        let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/indra");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/proposed");
+        let mut count = 0usize;
+        for entry in fs::read_dir(&dir).expect("read proposed dir") {
+            let path = entry.expect("entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("ind") {
+                continue;
+            }
+            let out_path = path.with_extension("out");
+            if !out_path.exists() {
+                continue;
+            }
+            let want = fs::read_to_string(&out_path).expect("read .out");
+            let run_out = std::process::Command::new(&bin)
+                .arg("run")
+                .arg(&path)
+                .output()
+                .expect("run indra");
+            assert!(
+                run_out.status.success(),
+                "indra run failed on {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&run_out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&run_out.stdout).trim_end(),
+                want.trim_end(),
+                "run stdout mismatch on {}",
+                path.display()
+            );
+
+            let exe = std::env::temp_dir().join(format!(
+                "indra_prop_{}_{}",
+                std::process::id(),
+                path.file_stem().unwrap().to_string_lossy()
+            ));
+            let build_out = std::process::Command::new(&bin)
+                .arg("build")
+                .arg(&path)
+                .arg("-o")
+                .arg(&exe)
+                .output()
+                .expect("build indra");
+            assert!(
+                build_out.status.success(),
+                "indra build failed on {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&build_out.stderr)
+            );
+            let native_out = std::process::Command::new(&exe)
+                .output()
+                .expect("run native");
+            let _ = fs::remove_file(&exe);
+            assert!(native_out.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&native_out.stdout).trim_end(),
+                want.trim_end(),
+                "native stdout mismatch on {}",
+                path.display()
+            );
+            count += 1;
+        }
+        assert!(count >= 10, "expected >= 10 proposed tests, ran {count}");
+    }
 }
