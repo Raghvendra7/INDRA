@@ -5,6 +5,92 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+}
+
+impl SemVer {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let s = s.trim().strip_prefix('v').unwrap_or(s.trim());
+        let mut parts = s.split('.');
+        let major = parts
+            .next()
+            .and_then(|p| p.parse::<u64>().ok())
+            .ok_or_else(|| format!("invalid semver `{s}`"))?;
+        let minor = parts
+            .next()
+            .and_then(|p| p.parse::<u64>().ok())
+            .unwrap_or(0);
+        let patch = parts
+            .next()
+            .and_then(|p| p.parse::<u64>().ok())
+            .unwrap_or(0);
+        if parts.next().is_some() {
+            return Err(format!("invalid semver `{s}`"));
+        }
+        Ok(Self {
+            major,
+            minor,
+            patch,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionReq {
+    Any,
+    Exact(SemVer),
+    Gte(SemVer),
+    Caret(SemVer),
+    Tilde(SemVer),
+}
+
+impl VersionReq {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let s = s.trim();
+        if s == "*" || s.is_empty() {
+            return Ok(Self::Any);
+        }
+        if let Some(rest) = s.strip_prefix("^") {
+            return Ok(Self::Caret(SemVer::parse(rest)?));
+        }
+        if let Some(rest) = s.strip_prefix("~") {
+            return Ok(Self::Tilde(SemVer::parse(rest)?));
+        }
+        if let Some(rest) = s.strip_prefix(">=") {
+            return Ok(Self::Gte(SemVer::parse(rest)?));
+        }
+        if let Some(rest) = s.strip_prefix('=') {
+            return Ok(Self::Exact(SemVer::parse(rest)?));
+        }
+        Ok(Self::Caret(SemVer::parse(s)?))
+    }
+
+    pub fn matches(&self, v: &SemVer) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Exact(req) => v == req,
+            Self::Gte(req) => v >= req,
+            Self::Caret(req) => {
+                if v < req {
+                    return false;
+                }
+                if req.major > 0 {
+                    v.major == req.major
+                } else if req.minor > 0 {
+                    v.major == 0 && v.minor == req.minor
+                } else {
+                    v.major == 0 && v.minor == 0 && v.patch == req.patch
+                }
+            }
+            Self::Tilde(req) => v >= req && v.major == req.major && v.minor == req.minor,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DepSpec {
     Path(PathBuf),
@@ -13,6 +99,7 @@ pub enum DepSpec {
         branch: Option<String>,
         tag: Option<String>,
         rev: Option<String>,
+        version: Option<String>,
     },
 }
 
@@ -123,6 +210,7 @@ impl Manifest {
                         branch,
                         tag,
                         rev,
+                        version,
                     } => {
                         let mut parts = vec![format!("git = \"{url}\"")];
                         if let Some(b) = branch {
@@ -133,6 +221,9 @@ impl Manifest {
                         }
                         if let Some(r) = rev {
                             parts.push(format!("rev = \"{r}\""));
+                        }
+                        if let Some(v) = version {
+                            parts.push(format!("version = \"{v}\""));
                         }
                         out.push_str(&format!("{k} = {{ {} }}\n", parts.join(", ")));
                     }
@@ -171,6 +262,7 @@ impl Manifest {
                 branch,
                 tag,
                 rev,
+                version,
             } => {
                 let deps_dir = manifest_dir.join(".indra").join("deps");
                 let target = deps_dir.join(pkg);
@@ -231,6 +323,9 @@ impl Manifest {
                         );
                         let _ = lock.save(&lock_path);
                     }
+                }
+                if let Some(req_str) = version {
+                    validate_dep_version(&target, pkg, req_str)?;
                 }
                 Ok(Some(target))
             }
@@ -355,6 +450,26 @@ impl Lockfile {
     }
 }
 
+fn validate_dep_version(dep_root: &Path, pkg: &str, req_str: &str) -> Result<(), String> {
+    let req = VersionReq::parse(req_str)?;
+    let toml_path = dep_root.join("indra.toml");
+    let src = fs::read_to_string(&toml_path).map_err(|e| {
+        format!(
+            "dependency `{pkg}` requires version `{req_str}` but `{}` could not be read: {e}",
+            toml_path.display()
+        )
+    })?;
+    let m = Manifest::parse(&src)?;
+    let actual = SemVer::parse(&m.version)?;
+    if !req.matches(&actual) {
+        return Err(format!(
+            "dependency `{pkg}` version `{}` does not satisfy constraint `{req_str}`",
+            m.version
+        ));
+    }
+    Ok(())
+}
+
 fn git_head_rev(repo_dir: &Path) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
@@ -408,6 +523,7 @@ fn parse_dep_value(val: &str, line_no: usize) -> Result<DepSpec, String> {
         let mut branch: Option<String> = None;
         let mut tag: Option<String> = None;
         let mut rev: Option<String> = None;
+        let mut version: Option<String> = None;
         for part in inner.split(',') {
             let part = part.trim();
             if part.is_empty() {
@@ -423,6 +539,7 @@ fn parse_dep_value(val: &str, line_no: usize) -> Result<DepSpec, String> {
                 "branch" => branch = Some(q),
                 "tag" => tag = Some(q),
                 "rev" => rev = Some(q),
+                "version" => version = Some(q),
                 _ => {}
             }
         }
@@ -435,6 +552,7 @@ fn parse_dep_value(val: &str, line_no: usize) -> Result<DepSpec, String> {
                 branch,
                 tag,
                 rev,
+                version,
             });
         }
     }
@@ -480,7 +598,36 @@ net = { git = "https://example.com/net.git", tag = "v0.1.0" }
                 branch: None,
                 tag: Some("v0.1.0".to_string()),
                 rev: None,
+                version: None,
             })
         );
+    }
+
+    #[test]
+    fn semver_requirements_match_correctly() {
+        use super::{SemVer, VersionReq};
+        let v123 = SemVer::parse("1.2.3").unwrap();
+        let v150 = SemVer::parse("1.5.0").unwrap();
+        let v200 = SemVer::parse("2.0.0").unwrap();
+        let v021 = SemVer::parse("0.2.1").unwrap();
+        let v030 = SemVer::parse("0.3.0").unwrap();
+
+        let caret1 = VersionReq::parse("^1.2.0").unwrap();
+        assert!(caret1.matches(&v123));
+        assert!(caret1.matches(&v150));
+        assert!(!caret1.matches(&v200));
+
+        let caret0 = VersionReq::parse("^0.2.0").unwrap();
+        assert!(caret0.matches(&v021));
+        assert!(!caret0.matches(&v030));
+
+        let tilde = VersionReq::parse("~1.2.0").unwrap();
+        assert!(tilde.matches(&v123));
+        assert!(!tilde.matches(&v150));
+
+        let gte = VersionReq::parse(">=1.5.0").unwrap();
+        assert!(!gte.matches(&v123));
+        assert!(gte.matches(&v150));
+        assert!(gte.matches(&v200));
     }
 }

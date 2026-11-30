@@ -34,6 +34,12 @@ fn main() {
         "fetch" => {
             cmd_fetch();
         }
+        "update" => {
+            cmd_update();
+        }
+        "clean" => {
+            cmd_clean();
+        }
         "run" => {
             if let Some(path) = args.get(1) {
                 cmd_run(path, &args[2..]);
@@ -117,8 +123,8 @@ fn main() {
         "test" => {
             if let Some(path) = args.get(1) {
                 cmd_test(path);
-            } else if let Some(entry) = default_project_entry() {
-                cmd_test(&entry);
+            } else if std::path::Path::new("indra.toml").is_file() {
+                cmd_test_project();
             } else {
                 eprintln!("usage: indra test <file.ind>");
                 process::exit(2);
@@ -141,6 +147,8 @@ Commands:
   init <name>                  Create a new IND-RA project
   add <name> <path|--git url>  Add a path or git dependency to indra.toml
   fetch                        Fetch dependencies and update indra.lock
+  update                       Re-fetch git dependencies and refresh indra.lock
+  clean                        Remove .indra/ cache and a.out binary
   run [file.ind] [args...]     Run via MIR interpreter (defaults to indra.toml entry)
   build [file.ind] [-o out]    Compile to native binary via C11 + clang
   check [--format=json] [file] Typecheck and report diagnostics
@@ -313,6 +321,35 @@ fn fmt_single_file(path: &str, check_only: bool) {
 }
 
 fn cmd_test(path: &str) {
+    let (passed, failed) = run_tests_in_file(path);
+    println!("{passed} passed; {failed} failed");
+    if failed > 0 {
+        process::exit(1);
+    }
+}
+
+fn cmd_test_project() {
+    let mut files = Vec::new();
+    for dir in ["src", "tests"] {
+        let p = std::path::Path::new(dir);
+        if p.is_dir() {
+            collect_ind_files(p, &mut files);
+        }
+    }
+    let mut total_passed = 0usize;
+    let mut total_failed = 0usize;
+    for f in files {
+        let (p, fl) = run_tests_in_file(&f.to_string_lossy());
+        total_passed += p;
+        total_failed += fl;
+    }
+    println!("{total_passed} passed; {total_failed} failed");
+    if total_failed > 0 {
+        process::exit(1);
+    }
+}
+
+fn run_tests_in_file(path: &str) -> (usize, usize) {
     let program = load_entry(path);
     let diags = ind_types::check(&program);
     if !diags.is_empty() {
@@ -353,10 +390,7 @@ fn cmd_test(path: &str) {
             }
         }
     }
-    println!("{passed} passed; {failed} failed");
-    if failed > 0 {
-        process::exit(1);
-    }
+    (passed, failed)
 }
 
 fn cmd_doc(path: &str) {
@@ -415,6 +449,7 @@ fn cmd_add(args: &[String]) {
         let mut branch = None;
         let mut tag = None;
         let mut rev = None;
+        let mut version = None;
         let mut i = 3;
         while i < args.len() {
             match args[i].as_str() {
@@ -430,6 +465,10 @@ fn cmd_add(args: &[String]) {
                     i += 1;
                     rev = args.get(i).cloned();
                 }
+                "--version" => {
+                    i += 1;
+                    version = args.get(i).cloned();
+                }
                 other => {
                     eprintln!("indra add: unknown option `{other}`");
                     process::exit(2);
@@ -442,6 +481,7 @@ fn cmd_add(args: &[String]) {
             branch,
             tag,
             rev,
+            version,
         };
         if let Err(e) = add_dependency_spec(std::path::Path::new("."), name, spec) {
             eprintln!("indra: {e}");
@@ -488,6 +528,25 @@ fn cmd_fetch() {
             eprintln!("indra: {e}");
             process::exit(1);
         }
+    }
+}
+
+fn cmd_update() {
+    let project_dir = std::path::Path::new(".");
+    let _ = fs::remove_file(project_dir.join("indra.lock"));
+    let _ = fs::remove_dir_all(project_dir.join(".indra").join("deps"));
+    cmd_fetch();
+}
+
+fn cmd_clean() {
+    let project_dir = std::path::Path::new(".");
+    if project_dir.join(".indra").exists() {
+        let _ = fs::remove_dir_all(project_dir.join(".indra"));
+        println!("removed .indra/");
+    }
+    if project_dir.join("a.out").exists() {
+        let _ = fs::remove_file(project_dir.join("a.out"));
+        println!("removed a.out");
     }
 }
 
@@ -646,6 +705,7 @@ mod tests {
                 branch: None,
                 tag: None,
                 rev: None,
+                version: Some("^0.1.0".to_string()),
             },
         )
         .expect("add git dep");

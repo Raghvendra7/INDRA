@@ -5,17 +5,18 @@ All Core 0 (Levels 0-7) + M3 + M4 + M5 stdlib/DX milestones complete and merged 
 - Conformance + diagnostics: 21/21 passing (`indra run` via MIR interpreter + `indra check --format=json` covering E0001, E0002, E0004, E0005).
 - Native C11 backend (`--mode build`): 17/17 conformance + all 28 proposed tests (`18`–`45`) passing with refcounted `IndStr`/`IndList`/`IndMap`/`IndClosure`/`IndTask`/`IndChan`/`IndSocket` and checked `i64` arithmetic.
 - Stdlib v0 (`spec/03-stdlib-v0.md` DRAFT) & M5–M14 builtins: `args`, `read_stdin`, `read_file`, `write_file`, `append_file`, `remove_file`, `create_dir`, `file_exists`, `list_dir`, `exec`, `exit`, `now_ms`, `sleep_ms`, `abs`, `min`, `max`, `parse_int`, `parse_float`, `int_to_float`, `float_to_int`, `env_var`, `json_get`, `tcp_listen`/`TcpListener` (`port`, `accept`, `close`), `tcp_connect`/`TcpStream` (`read`, `write`, `close`), `Map<K, V>`, `Set<T>`, `Option` combinators (`is_some`, `is_none`, `unwrap_or`, `map`, `and_then`), `Result` combinators (`is_ok`, `is_err`, `unwrap_or`, `map`, `and_then`), `Task<T>` (`spawn`, `.join()`), `Channel<T>` (`channel_new`/`Channel.new`, `.send()`, `.recv()`), `List.map`/`filter`/`fold`/`any`/`all`/`find`/`join`/`reverse`/`sort`/`slice`, `String.lines`/`contains`/`trim`/`split`/`starts_with`/`ends_with`/`replace`/`to_upper`/`to_lower`/`chars`/`substring`/`index_of`/`repeat` + `examples/log_filter.ind`, `examples/task_runner.ind`, `examples/tcp_echo.ind`, & `examples/http_server.ind`.
-- Tooling & DX: `indra fmt` (file, directory, or project `src/`), `indra test` (`#[test]` + `assert`), `indra init`, `indra add` (path + `--git`), `indra fetch` (`indra.toml` + `indra.lock`), `indra doc` (`///` + `//@`), `indra repl`, `indra lsp` (diagnostics, formatting, go-to-definition), `indra --help` / `--version`.
-- Language features: `|>` pipe operator, `defer`, multi-file & package `import`, `Float` ops, generic `struct`/`enum`/`fn`, `impl` methods, named/default args, multi-line `"""..."""` strings, `trait` + `impl Trait for Type`, struct destructuring `let`, `match` guards (`if cond =>`), first-class closures with captures (`fn(T): R`, `|x: T| expr`, `|| expr`), and concurrency (`spawn`, `Task<T>`, `Channel<T>`).
+- Tooling & DX: `indra fmt` (file, directory, or project `src/`), `indra test` (file or project `src/` + `tests/`), `indra init`, `indra add` (path + `--git --version`), `indra fetch`, `indra update`, `indra clean`, `indra doc` (`///` + `//@`), `indra repl`, `indra lsp` (diagnostics, formatting, go-to-definition), `indra --help` / `--version`.
+- Language features: `|>` pipe operator, `defer`, multi-file & package `import` (`indra.toml` + `indra.lock` + semver `^`/`~`/`>=`/`=`), `Float` ops, generic `struct`/`enum`/`fn`, `impl` methods, named/default args, multi-line `"""..."""` strings, `trait` + `impl Trait for Type`, struct destructuring `let`, `match` guards (`if cond =>`), first-class closures with captures (`fn(T): R`, `|x: T| expr`, `|| expr`), and concurrency (`spawn`, `Task<T>`, `Channel<T>`).
 
 ## Current level / pass count
-- Level: 7 + M3–M14 (`examples/http_server.ind`, recursive `indra fmt <dir>`)
+- Level: 7 + M3–M15 (`indra.toml` semver constraints, `indra update`, `indra clean`, project-wide `indra test`)
 - Conformance: 21/21 (run + diagnostics), 17/17 (native C11 build), 28/28 proposed tests (`18`–`45` in both run and build modes)
 
 ## Next step
-M15+ next options: Cranelift/LLVM native backend or `indra.toml` remote registry/semver.
+M16+ next options: Cranelift/LLVM native backend or remote package registry index.
 
 ## Log
+- 2026-11-30: Added semver version constraint parsing/validation (`^`, `~`, `>=`, `=`) in `indra.toml`, `indra update`, `indra clean`, and project-wide `indra test` discovery.
 - 2026-11-30: Added pure-INDRA HTTP/1.1 server example (`examples/http_server.ind` with `#[test]` unit tests) and recursive directory/project support in `indra fmt`.
 - 2026-11-30: Added `tcp_listen`/`TcpListener` and `tcp_connect`/`TcpStream` across typechecker, MIR, interpreter, and POSIX sockets C11 runtime (test 45 + `examples/tcp_echo.ind`).
 - 2026-11-30: Added `append_file`, `remove_file`, `create_dir`, `String.index_of`, and `String.repeat` (test 44) and synced `README.md`.
