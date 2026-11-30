@@ -8,7 +8,7 @@
 
 [![Conformance](https://img.shields.io/badge/conformance-21%2F21_passing-brightgreen)](#verification)
 [![Native C11](https://img.shields.io/badge/native_C11-17%2F17_passing-brightgreen)](#verification)
-[![Proposed Suite](https://img.shields.io/badge/proposed_tests-14%2F14_passing-blue)](#verification)
+[![Proposed Suite](https://img.shields.io/badge/proposed_tests-27%2F27_passing-blue)](#verification)
 [![Compiler](https://img.shields.io/badge/compiler-Rust-orange)](#architecture)
 
 </div>
@@ -87,23 +87,26 @@ Everything you need ships in a single `indra` binary:
 | Command | Description |
 |---|---|
 | `indra init <name>` | Scaffold a new project (`indra.toml`, `src/main.ind`, `.gitignore`) |
-| `indra run <file.ind> [args...]` | Lower to MIR and run in the reference MIR interpreter |
-| `indra build <file.ind> -o <exe>` | Compile to a native binary via C11 (`clang -std=c11 -O1`) |
-| `indra check [--format=json] <file.ind>` | Type-check and emit human or JSON diagnostics (`E0001`–`E0005`) |
-| `indra test <file.ind>` | Run all `#[test]` functions with `assert(...)` |
+| `indra add <name> <path \| --git url>` | Add a local path or git dependency to `indra.toml` |
+| `indra fetch` | Fetch git dependencies and update `indra.lock` |
+| `indra run [file.ind] [args...]` | Lower to MIR and run in the reference MIR interpreter |
+| `indra build [file.ind] [-o exe]` | Compile to a native binary via C11 (`clang -std=c11 -O1`) |
+| `indra check [--format=json] [file]` | Type-check and emit human or JSON diagnostics (`E0001`–`E0005`) |
+| `indra test [file.ind]` | Run all `#[test]` functions with `assert(...)` |
 | `indra fmt [--check] <file.ind>` | Canonical, idempotent source formatter |
-| `indra doc <file.ind>` | Generate Markdown docs from `///` and `//@` comments |
+| `indra doc [file.ind]` | Generate Markdown docs from `///` and `//@` comments |
+| `indra repl` | Start an interactive REPL with persistent definitions & `let` bindings |
 | `indra lsp` | JSON-RPC Language Server (diagnostics, formatting, go-to-definition) |
 
 ---
 
 ## 🧩 Language Highlights
 
-- **Types & Safety**: `Int` (64-bit signed, checked overflow), `Float` (IEEE 754), `Bool`, `String` (UTF-8), `List<T>`, `Option<T>`, `Result<T, E>` with `?`, user `struct`s, algebraic `enum`s, and exhaustive `match` (`E0004`).
-- **Generics & Traits**: Generic `struct Box<T>`, `enum Either<L, R>`, generic `fn id<T>(x: T): T`, `impl` blocks, and `trait` + `impl Trait for Type` (monomorphized in MIR).
-- **Ergonomics**: Pipe operator `|>`, named arguments & default values, `defer` scope-exit cleanup, struct destructuring `let Point { x, y } = p`, multi-line `"""..."""` strings with `{expr}` interpolation, and `import "file.ind"` modules.
-- **Functional Collections**: Lambdas `|x: T| expr` with `List.map`, `List.filter`, and `List.fold`.
-- **Stdlib v0**: `args()`, `read_stdin()`, `read_file()`, `write_file()`, `String.lines()`, `String.contains()` — see [examples/log_filter.ind](examples/log_filter.ind).
+- **Types & Safety**: `Int` (64-bit signed, checked overflow), `Float` (IEEE 754), `Bool`, `String` (UTF-8), `List<T>`, `Map<K, V>`, `Set<T>`, `Option<T>`, `Result<T, E>` with `?` & combinators (`map`, `and_then`, `unwrap_or`), `Task<T>`, `Channel<T>`, user `struct`s, algebraic `enum`s, and exhaustive `match` with `if` guards (`E0004`).
+- **Generics, Traits & Closures**: Generic `struct Box<T>`, `enum Either<L, R>`, generic `fn id<T>(x: T): T`, `impl` blocks, `trait` + `impl Trait for Type`, and first-class closures with captures (`fn(T): R`, `|x: T| expr`, `|| expr`).
+- **Concurrency**: `spawn(|| ...)` returning `Task<T>` with `.join()`, plus typed `Channel<T>` (`Channel.new()`, `.send()`, `.recv()`) backed by `std::thread` in the interpreter and POSIX `<pthread.h>` in native C11 binaries — see [examples/task_runner.ind](examples/task_runner.ind).
+- **Packages & Ergonomics**: `indra.toml` path & git dependencies with `indra.lock`, pipe operator `|>`, named arguments & default values, `defer` scope-exit cleanup, struct destructuring `let Point { x, y } = p`, and multi-line `"""..."""` strings with `{expr}` interpolation.
+- **Collections & Stdlib**: `List.map`/`filter`/`fold`/`any`/`all`/`find`/`join`/`reverse`/`sort`/`slice`, `String.lines`/`contains`/`trim`/`split`/`starts_with`/`ends_with`/`replace`/`to_upper`/`to_lower`/`chars`/`substring`/`index_of`/`repeat`, `args()`, `read_stdin()`, `read_file()`, `write_file()`, `append_file()`, `remove_file()`, `create_dir()`, `file_exists()`, `list_dir()`, `exec()`, `exit()`, `now_ms()`, `sleep_ms()`, `abs()`/`min()`/`max()`, `parse_int()`, `parse_float()`, `env_var()`, and `json_get()` — see [examples/log_filter.ind](examples/log_filter.ind).
 
 ---
 
