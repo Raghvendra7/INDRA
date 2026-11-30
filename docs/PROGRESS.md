@@ -3,19 +3,20 @@
 ## Summary
 All Core 0 (Levels 0-7) + M3 + M4 + M5 stdlib/DX milestones complete and merged into `main`!
 - Conformance + diagnostics: 21/21 passing (`indra run` via MIR interpreter + `indra check --format=json` covering E0001, E0002, E0004, E0005).
-- Native C11 backend (`--mode build`): 17/17 conformance + all 17 proposed tests (`18`–`34`) passing with refcounted `IndStr`/`IndList` and checked `i64` arithmetic.
-- Stdlib v0 (`spec/03-stdlib-v0.md` DRAFT) & M5 builtins: `args`, `read_stdin`, `read_file`, `write_file`, `env_var`, `json_get`, `parse_int`, `List.fold`, `String.lines`, `String.contains`, `String.trim`, `String.split`, `String.starts_with`, `String.ends_with`, `String.replace` + `examples/log_filter.ind`.
+- Native C11 backend (`--mode build`): 17/17 conformance + all 18 proposed tests (`18`–`35`) passing with refcounted `IndStr`/`IndList`/`IndMap` and checked `i64` arithmetic.
+- Stdlib v0 (`spec/03-stdlib-v0.md` DRAFT) & M5 builtins: `args`, `read_stdin`, `read_file`, `write_file`, `env_var`, `json_get`, `parse_int`, `Map<K, V>` (`map_new`/`Map.new`, `set`, `get`, `contains`, `len`, `keys`), `List.fold`, `String.lines`, `String.contains`, `String.trim`, `String.split`, `String.starts_with`, `String.ends_with`, `String.replace` + `examples/log_filter.ind`.
 - Tooling & DX: `indra fmt`, `indra test` (`#[test]` + `assert`), `indra init`, `indra doc` (`///` + `//@`), `indra lsp` (diagnostics, formatting, go-to-definition).
 - Language features: `|>` pipe operator, `defer`, multi-file `import`, `Float` ops, generic `struct`/`enum`/`fn`, `impl` methods, named/default args, multi-line `"""..."""` strings, `trait` + `impl Trait for Type`, struct destructuring `let`, lambdas `|x: T| expr`, and `List.map`/`List.filter`/`List.fold`.
 
 ## Current level / pass count
-- Level: 7 + M3 + M4 + M5 (Stdlib & String/JSON/Config utilities)
-- Conformance: 21/21 (run + diagnostics), 17/17 (native C11 build), 17/17 proposed tests (`18`–`34` in both run and build modes)
+- Level: 7 + M3 + M4 + M5 (`Map<K, V>`, Stdlib & String/JSON/Config utilities)
+- Conformance: 21/21 (run + diagnostics), 17/17 (native C11 build), 18/18 proposed tests (`18`–`35` in both run and build modes)
 
 ## Next step
-M5/M6 next options: closures with variable captures, `Map<K, V>`, package manager dependencies in `indra.toml`, or Cranelift/LLVM backend.
+M5/M6 next options: package manager dependencies in `indra.toml`, standalone first-class closures with captures, or Cranelift/LLVM backend.
 
 ## Log
+- 2026-11-30: Added `Map<K, V>` (`map_new`/`Map.new`, `set`, `get`, `contains`, `len`, `keys`) across typechecker, MIR, interpreter, and refcounted C11 runtime (test 35).
 - 2026-11-30: Added `parse_int`, `String.ends_with`, `String.replace` (test 34), `String.trim`/`split`/`starts_with` (test 33), `json_get`/`env_var` (test 32), and `List.fold` (test 31).
 - 2026-11-29: Added `E0005` diagnostic test (21/21 conformance + diagnostics).
 - 2026-11-29: Completed `indra lsp` (diagnostics, formatting, definition), automated proposed test suite, struct destructuring `let`, lambdas, and `List.map`/`List.filter` (tests 29–30).

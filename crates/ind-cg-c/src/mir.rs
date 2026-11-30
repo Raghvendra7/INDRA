@@ -41,6 +41,11 @@ impl<'a> MirCodegen<'a> {
                     .insert(mangle_type(ty), ((**ok).clone(), (**err).clone()));
             }
             Type::List(inner) => self.register_type(inner),
+            Type::Map(k, v) => {
+                self.register_type(k);
+                self.register_type(v);
+                self.register_type(&Type::Option(v.clone()));
+            }
             _ => {}
         }
     }
@@ -53,6 +58,7 @@ impl<'a> MirCodegen<'a> {
             Type::String => "IndStr".to_string(),
             Type::Unit => "void".to_string(),
             Type::List(_) => "IndList".to_string(),
+            Type::Map(_, _) => "IndMap".to_string(),
             Type::Option(_) | Type::Result(_, _) => mangle_type(ty),
             Type::Struct(n) => format!("IndStruct_{n}"),
             Type::Enum(n) => format!("IndEnum_{n}"),
@@ -265,6 +271,35 @@ impl<'a> MirCodegen<'a> {
                     );
                 }
             }
+            MirStmt::Assign(id, Rvalue::MapNew { key_ty, val_ty }) => {
+                let lname = local_name(*id);
+                let kcty = self.c_type(key_ty);
+                let vcty = self.c_type(val_ty);
+                let str_key = if *key_ty == Type::String { 1 } else { 0 };
+                let _ = writeln!(
+                    out,
+                    "    {lname} = ind_map_new(sizeof({kcty}), sizeof({vcty}), {str_key});"
+                );
+            }
+            MirStmt::Assign(id, Rvalue::MapGet { base, key, val_ty }) => {
+                let lname = local_name(*id);
+                let m = emit_op(base);
+                let k = emit_op(key);
+                let vcty = self.c_type(val_ty);
+                let _ = writeln!(
+                    out,
+                    "    {{ __typeof__({k}) _mk = {k}; void* _mp = ind_map_get_ptr({m}, &_mk); if (_mp) {{ {lname}.tag = 1; {lname}.val = *({vcty}*)_mp; }} else {{ {lname}.tag = 0; }} }}"
+                );
+            }
+            MirStmt::Assign(id, Rvalue::MapContains { base, key }) => {
+                let lname = local_name(*id);
+                let m = emit_op(base);
+                let k = emit_op(key);
+                let _ = writeln!(
+                    out,
+                    "    {{ __typeof__({k}) _mk = {k}; {lname} = ind_map_contains({m}, &_mk); }}"
+                );
+            }
             MirStmt::Assign(id, rval) => {
                 let lname = local_name(*id);
                 let lty = &f.locals[id.0].ty;
@@ -341,6 +376,15 @@ impl<'a> MirCodegen<'a> {
                     "    {{ __typeof__({i}) _item = {i}; ind_list_push({l}, &_item); }}"
                 );
             }
+            MirStmt::MapSet { map, key, val } => {
+                let m = emit_op(map);
+                let k = emit_op(key);
+                let v = emit_op(val);
+                let _ = writeln!(
+                    out,
+                    "    {{ __typeof__({k}) _mk = {k}; __typeof__({v}) _mv = {v}; ind_map_set({m}, &_mk, &_mv); }}"
+                );
+            }
             MirStmt::Print(op, ty) => {
                 let s = emit_op(op);
                 match ty {
@@ -373,6 +417,9 @@ impl<'a> MirCodegen<'a> {
                     Type::List(_) => {
                         let _ = writeln!(out, "    ind_list_retain({lname});");
                     }
+                    Type::Map(_, _) => {
+                        let _ = writeln!(out, "    ind_map_retain({lname});");
+                    }
                     _ => {}
                 }
             }
@@ -384,6 +431,9 @@ impl<'a> MirCodegen<'a> {
                     }
                     Type::List(_) => {
                         let _ = writeln!(out, "    ind_list_release({lname});");
+                    }
+                    Type::Map(_, _) => {
+                        let _ = writeln!(out, "    ind_map_release({lname});");
                     }
                     _ => {}
                 }
@@ -519,7 +569,12 @@ impl<'a> MirCodegen<'a> {
                     emit_op(val)
                 )
             }
-            Rvalue::ListNew { .. } => unreachable!("handled in emit_stmt"),
+            Rvalue::ListNew { .. }
+            | Rvalue::MapNew { .. }
+            | Rvalue::MapGet { .. }
+            | Rvalue::MapContains { .. } => unreachable!("handled in emit_stmt"),
+            Rvalue::MapLen(base) => format!("((int64_t)({})->len)", emit_op(base)),
+            Rvalue::MapKeys { base, .. } => format!("ind_map_keys({})", emit_op(base)),
             Rvalue::ListIndex { base, index } => {
                 let ecty = self.c_type(dst_ty);
                 format!(
@@ -806,6 +861,94 @@ static bool ind_parse_int(IndStr s, int64_t* out_val, IndStr* out_err) {
     }
     *out_val = neg ? (acc == (uint64_t)INT64_MAX + 1ULL ? INT64_MIN : -(int64_t)acc) : (int64_t)acc;
     return true;
+}
+
+typedef struct IndMapObj {
+    int64_t rc;
+    size_t len;
+    size_t cap;
+    size_t key_size;
+    size_t val_size;
+    int str_key;
+    char* keys;
+    char* vals;
+} IndMapObj;
+typedef IndMapObj* IndMap;
+
+static IndMap ind_map_new(size_t key_size, size_t val_size, int str_key) {
+    IndMap m = (IndMap)malloc(sizeof(IndMapObj));
+    if (!m) ind_panic("out of memory");
+    m->rc = 1;
+    m->len = 0;
+    m->cap = 8;
+    m->key_size = key_size;
+    m->val_size = val_size;
+    m->str_key = str_key;
+    m->keys = (char*)malloc(m->cap * key_size);
+    m->vals = (char*)malloc(m->cap * val_size);
+    if (!m->keys || !m->vals) ind_panic("out of memory");
+    return m;
+}
+
+static void ind_map_retain(IndMap m) {
+    if (m) m->rc++;
+}
+
+static void ind_map_release(IndMap m) {
+    if (m && --m->rc == 0) {
+        free(m->keys);
+        free(m->vals);
+        free(m);
+    }
+}
+
+static int64_t ind_map_find(IndMap m, const void* key) {
+    for (size_t i = 0; i < m->len; i++) {
+        const char* kptr = m->keys + i * m->key_size;
+        if (m->str_key) {
+            IndStr a = *(const IndStr*)kptr;
+            IndStr b = *(const IndStr*)key;
+            if (ind_str_eq(a, b)) return (int64_t)i;
+        } else {
+            if (memcmp(kptr, key, m->key_size) == 0) return (int64_t)i;
+        }
+    }
+    return -1;
+}
+
+static void ind_map_set(IndMap m, const void* key, const void* val) {
+    int64_t idx = ind_map_find(m, key);
+    if (idx >= 0) {
+        memcpy(m->vals + (size_t)idx * m->val_size, val, m->val_size);
+        return;
+    }
+    if (m->len == m->cap) {
+        m->cap *= 2;
+        m->keys = (char*)realloc(m->keys, m->cap * m->key_size);
+        m->vals = (char*)realloc(m->vals, m->cap * m->val_size);
+        if (!m->keys || !m->vals) ind_panic("out of memory");
+    }
+    memcpy(m->keys + m->len * m->key_size, key, m->key_size);
+    memcpy(m->vals + m->len * m->val_size, val, m->val_size);
+    m->len++;
+}
+
+static void* ind_map_get_ptr(IndMap m, const void* key) {
+    int64_t idx = ind_map_find(m, key);
+    if (idx < 0) return NULL;
+    return m->vals + (size_t)idx * m->val_size;
+}
+
+static bool ind_map_contains(IndMap m, const void* key) {
+    return ind_map_find(m, key) >= 0;
+}
+
+static IndList ind_map_keys(IndMap m) {
+    IndList l = ind_list_new(m->key_size);
+    for (size_t i = 0; i < m->len; i++) {
+        ind_list_push(l, m->keys + i * m->key_size);
+    }
+    return l;
 }
 
 "#;

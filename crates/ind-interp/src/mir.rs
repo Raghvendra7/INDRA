@@ -74,6 +74,23 @@ impl<'a> MirInterp<'a> {
                             return Err(RuntimeError::err("`push` on non-List"));
                         }
                     }
+                    MirStmt::MapSet { map, key, val } => {
+                        let mval = self.eval_op(map, &locals)?;
+                        let kval = self.eval_op(key, &locals)?;
+                        let vval = self.eval_op(val, &locals)?;
+                        if let Value::Map(entries) = mval {
+                            let mut entries = entries.borrow_mut();
+                            if let Some((_, existing)) =
+                                entries.iter_mut().find(|(ek, _)| map_key_eq(ek, &kval))
+                            {
+                                *existing = vval;
+                            } else {
+                                entries.push((kval, vval));
+                            }
+                        } else {
+                            return Err(RuntimeError::err("`set` on non-Map"));
+                        }
+                    }
                     MirStmt::Print(op, _) => {
                         let val = self.eval_op(op, &locals)?;
                         println!("{val}");
@@ -349,6 +366,52 @@ impl<'a> MirInterp<'a> {
                 let len = list.borrow().len() as i64;
                 Ok(Value::Int(len))
             }
+            Rvalue::MapNew { .. } => Ok(Value::Map(Rc::new(RefCell::new(Vec::new())))),
+            Rvalue::MapGet { base, key, .. } => {
+                let Value::Map(entries) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("get on non-Map"));
+                };
+                let kval = self.eval_op(key, locals)?;
+                let found = entries
+                    .borrow()
+                    .iter()
+                    .find(|(ek, _)| map_key_eq(ek, &kval))
+                    .map(|(_, v)| v.clone());
+                Ok(match found {
+                    Some(v) => Value::Variant {
+                        enum_name: "Option".to_string(),
+                        variant: "Some".to_string(),
+                        payload: vec![v],
+                    },
+                    None => Value::Variant {
+                        enum_name: "Option".to_string(),
+                        variant: "None".to_string(),
+                        payload: Vec::new(),
+                    },
+                })
+            }
+            Rvalue::MapContains { base, key } => {
+                let Value::Map(entries) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("contains on non-Map"));
+                };
+                let kval = self.eval_op(key, locals)?;
+                let found = entries.borrow().iter().any(|(ek, _)| map_key_eq(ek, &kval));
+                Ok(Value::Bool(found))
+            }
+            Rvalue::MapLen(base) => {
+                let Value::Map(entries) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("len on non-Map"));
+                };
+                let len = entries.borrow().len() as i64;
+                Ok(Value::Int(len))
+            }
+            Rvalue::MapKeys { base, .. } => {
+                let Value::Map(entries) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("keys on non-Map"));
+                };
+                let keys = entries.borrow().iter().map(|(k, _)| k.clone()).collect();
+                Ok(Value::List(Rc::new(RefCell::new(keys))))
+            }
             Rvalue::StringLen(base) => {
                 let Value::String(s) = self.eval_op(base, locals)? else {
                     return Err(RuntimeError::err("len on non-String"));
@@ -464,6 +527,17 @@ impl<'a> MirInterp<'a> {
                 Ok(payload[0].clone())
             }
         }
+    }
+}
+
+fn map_key_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Float(x), Value::Float(y)) => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Unit, Value::Unit) => true,
+        _ => false,
     }
 }
 

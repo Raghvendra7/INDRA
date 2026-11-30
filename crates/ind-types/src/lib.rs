@@ -18,6 +18,7 @@ pub enum Type {
     String,
     Unit,
     List(Box<Type>),
+    Map(Box<Type>, Box<Type>),
     Option(Box<Type>),
     Result(Box<Type>, Box<Type>),
     Struct(String),
@@ -38,6 +39,7 @@ impl fmt::Display for Type {
             Type::String => write!(f, "String"),
             Type::Unit => write!(f, "()"),
             Type::List(t) => write!(f, "List<{t}>"),
+            Type::Map(k, v) => write!(f, "Map<{k}, {v}>"),
             Type::Option(t) => write!(f, "Option<{t}>"),
             Type::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
             Type::Struct(n) | Type::Enum(n) | Type::Param(n) => write!(f, "{n}"),
@@ -134,6 +136,10 @@ impl Checker {
                 "Bool" => Type::Bool,
                 "String" => Type::String,
                 "List" if args.len() == 1 => Type::List(Box::new(self.resolve_type(&args[0]))),
+                "Map" if args.len() == 2 => Type::Map(
+                    Box::new(self.resolve_type(&args[0])),
+                    Box::new(self.resolve_type(&args[1])),
+                ),
                 "Option" if args.len() == 1 => Type::Option(Box::new(self.resolve_type(&args[0]))),
                 "Result" if args.len() == 2 => Type::Result(
                     Box::new(self.resolve_type(&args[0])),
@@ -1015,6 +1021,7 @@ impl Checker {
                     }
                     Type::Result(Box::new(Type::Int), Box::new(Type::String))
                 }
+                "map_new" => Type::Map(Box::new(Type::Unknown), Box::new(Type::Unknown)),
                 "Some" => {
                     let inner = arg_tys.into_iter().next().unwrap_or(Type::Unknown);
                     Type::Option(Box::new(inner))
@@ -1090,6 +1097,9 @@ impl Checker {
             },
             Expr::Field { base, name, .. } => {
                 if let Expr::Ident(enum_name, _) = base.as_ref() {
+                    if enum_name == "Map" && name == "new" {
+                        return Type::Map(Box::new(Type::Unknown), Box::new(Type::Unknown));
+                    }
                     if let Some(variants) = self.enums.get(enum_name).cloned() {
                         let tparams = self.enum_params.get(enum_name).cloned().unwrap_or_default();
                         if tparams.is_empty() {
@@ -1110,7 +1120,9 @@ impl Checker {
                 }
                 let bty = self.check_expr(base);
                 match (bty, name.as_str()) {
-                    (Type::List(_), "len") | (Type::String, "len") => Type::Int,
+                    (Type::List(_), "len") | (Type::Map(_, _), "len") | (Type::String, "len") => {
+                        Type::Int
+                    }
                     (Type::String, "lines") => Type::List(Box::new(Type::String)),
                     (Type::String, "trim") => Type::String,
                     (Type::String, "split") => {
@@ -1191,6 +1203,52 @@ impl Checker {
                     },
                     (Type::List(inner), "filter") => Type::List(inner),
                     (Type::List(_), "fold") => arg_tys.first().cloned().unwrap_or(Type::Unknown),
+                    (Type::Map(k, v), "set") => {
+                        if let Some(k_ty) = arg_tys.first() {
+                            if !types_compatible(&k, k_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `{k}`, found `{k_ty}`"),
+                                    args[0].span(),
+                                ));
+                            }
+                        }
+                        if let Some(v_ty) = arg_tys.get(1) {
+                            if !types_compatible(&v, v_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `{v}`, found `{v_ty}`"),
+                                    args[1].span(),
+                                ));
+                            }
+                        }
+                        Type::Unit
+                    }
+                    (Type::Map(k, v), "get") => {
+                        if let Some(k_ty) = arg_tys.first() {
+                            if !types_compatible(&k, k_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `{k}`, found `{k_ty}`"),
+                                    args[0].span(),
+                                ));
+                            }
+                        }
+                        Type::Option(v)
+                    }
+                    (Type::Map(k, _), "contains") => {
+                        if let Some(k_ty) = arg_tys.first() {
+                            if !types_compatible(&k, k_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `{k}`, found `{k_ty}`"),
+                                    args[0].span(),
+                                ));
+                            }
+                        }
+                        Type::Bool
+                    }
+                    (Type::Map(k, _), "keys") => Type::List(k),
                     (Type::Unknown, _) => Type::Unknown,
                     (Type::Struct(ref tname), _) | (Type::Enum(ref tname), _) => {
                         if let Some(sig) = self.methods.get(&(tname.clone(), name.clone())).cloned()
@@ -1337,6 +1395,9 @@ fn types_compatible(a: &Type, b: &Type) -> bool {
     match (a, b) {
         (Type::Unknown, _) | (_, Type::Unknown) => true,
         (Type::List(x), Type::List(y)) => types_compatible(x, y),
+        (Type::Map(k1, v1), Type::Map(k2, v2)) => {
+            types_compatible(k1, k2) && types_compatible(v1, v2)
+        }
         (Type::Option(x), Type::Option(y)) => types_compatible(x, y),
         (Type::Result(ok1, err1), Type::Result(ok2, err2)) => {
             types_compatible(ok1, ok2) && types_compatible(err1, err2)
@@ -1358,6 +1419,10 @@ fn substitute_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
     match ty {
         Type::Param(p) => subst.get(p).cloned().unwrap_or(Type::Unknown),
         Type::List(t) => Type::List(Box::new(substitute_type(t, subst))),
+        Type::Map(k, v) => Type::Map(
+            Box::new(substitute_type(k, subst)),
+            Box::new(substitute_type(v, subst)),
+        ),
         Type::Option(t) => Type::Option(Box::new(substitute_type(t, subst))),
         Type::Result(ok, err) => Type::Result(
             Box::new(substitute_type(ok, subst)),
@@ -1383,7 +1448,7 @@ fn infer_subst(pat: &Type, actual: &Type, subst: &mut HashMap<String, Type>) {
         (Type::List(p), Type::List(a)) | (Type::Option(p), Type::Option(a)) => {
             infer_subst(p, a, subst);
         }
-        (Type::Result(po, pe), Type::Result(ao, ae)) => {
+        (Type::Result(po, pe), Type::Result(ao, ae)) | (Type::Map(po, pe), Type::Map(ao, ae)) => {
             infer_subst(po, ao, subst);
             infer_subst(pe, ae, subst);
         }

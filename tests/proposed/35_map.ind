@@ -1,0 +1,32 @@
+fn main() {
+    let scores: Map<String, Int> = map_new();
+    scores.set("alice", 10);
+    scores.set("bob", 20);
+    scores.set("alice", 15);
+
+    assert(scores.len() == 2);
+    assert(scores.contains("alice"));
+    assert(!scores.contains("carol"));
+
+    match scores.get("alice") {
+        Some(v) => print("alice={v}"),
+        None => print("missing"),
+    }
+
+    match scores.get("carol") {
+        Some(v) => print("carol={v}"),
+        None => print("carol=none"),
+    }
+
+    let keys = scores.keys();
+    print("keys={keys.len()}:{keys[0]}:{keys[1]}");
+
+    let ids: Map<Int, String> = Map.new();
+    ids.set(1, "one");
+    ids.set(2, "two");
+    match ids.get(2) {
+        Some(s) => print("2={s}"),
+        None => print("missing"),
+    }
+}
+

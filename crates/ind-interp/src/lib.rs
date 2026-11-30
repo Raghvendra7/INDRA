@@ -26,6 +26,7 @@ pub enum Value {
         payload: Vec<Value>,
     },
     List(Rc<RefCell<Vec<Value>>>),
+    Map(Rc<RefCell<Vec<(Value, Value)>>>),
     Unit,
 }
 
@@ -41,6 +42,7 @@ impl fmt::Display for Value {
                 enum_name, variant, ..
             } => write!(f, "{enum_name}.{variant}"),
             Value::List(items) => write!(f, "<list len={}>", items.borrow().len()),
+            Value::Map(items) => write!(f, "<map len={}>", items.borrow().len()),
             Value::Unit => write!(f, "()"),
         }
     }

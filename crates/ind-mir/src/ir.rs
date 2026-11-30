@@ -77,6 +77,24 @@ pub enum Rvalue {
         index: Operand,
     },
     ListLen(Operand),
+    MapNew {
+        key_ty: Type,
+        val_ty: Type,
+    },
+    MapGet {
+        base: Operand,
+        key: Operand,
+        val_ty: Type,
+    },
+    MapContains {
+        base: Operand,
+        key: Operand,
+    },
+    MapLen(Operand),
+    MapKeys {
+        base: Operand,
+        key_ty: Type,
+    },
     StringLen(Operand),
     StringLines(Operand),
     StringTrim(Operand),
@@ -126,6 +144,11 @@ pub enum MirStmt {
         list: Operand,
         item: Operand,
     },
+    MapSet {
+        map: Operand,
+        key: Operand,
+        val: Operand,
+    },
     Print(Operand, Type),
     Panic(Operand),
     Retain(LocalId),
@@ -168,5 +191,5 @@ pub struct MirProgram {
 }
 
 pub fn is_refcounted(ty: &Type) -> bool {
-    matches!(ty, Type::String | Type::List(_))
+    matches!(ty, Type::String | Type::List(_) | Type::Map(_, _))
 }

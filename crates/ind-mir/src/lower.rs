@@ -139,6 +139,10 @@ impl ProgramLowerer {
                 "Bool" => Type::Bool,
                 "String" => Type::String,
                 "List" if args.len() == 1 => Type::List(Box::new(self.resolve_type(&args[0]))),
+                "Map" if args.len() == 2 => Type::Map(
+                    Box::new(self.resolve_type(&args[0])),
+                    Box::new(self.resolve_type(&args[1])),
+                ),
                 "Option" if args.len() == 1 => Type::Option(Box::new(self.resolve_type(&args[0]))),
                 "Result" if args.len() == 2 => Type::Result(
                     Box::new(self.resolve_type(&args[0])),
@@ -310,6 +314,10 @@ impl ProgramLowerer {
         match ty {
             Type::Param(p) => subst.get(p).cloned().unwrap_or(Type::Unknown),
             Type::List(t) => Type::List(Box::new(self.subst_and_inst(t, subst))),
+            Type::Map(k, v) => Type::Map(
+                Box::new(self.subst_and_inst(k, subst)),
+                Box::new(self.subst_and_inst(v, subst)),
+            ),
             Type::Option(t) => Type::Option(Box::new(self.subst_and_inst(t, subst))),
             Type::Result(o, e) => Type::Result(
                 Box::new(self.subst_and_inst(o, subst)),
@@ -990,6 +998,16 @@ impl<'a> FnLowerer<'a> {
             }
             Expr::Field { base, name, .. } => {
                 if let Expr::Ident(enum_name, _) = base.as_ref() {
+                    if enum_name == "Map" && name == "new" {
+                        let (key_ty, val_ty) = match expected {
+                            Some(Type::Map(k, v)) => ((**k).clone(), (**v).clone()),
+                            _ => (Type::Unknown, Type::Unknown),
+                        };
+                        let ty = Type::Map(Box::new(key_ty.clone()), Box::new(val_ty.clone()));
+                        let id =
+                            self.assign_to_new_local(Rvalue::MapNew { key_ty, val_ty }, ty.clone());
+                        return Ok((Operand::Copy(id), ty));
+                    }
                     if self.prog.generic_enums.contains_key(enum_name) {
                         let mangled = match expected {
                             Some(Type::Enum(m)) => m.clone(),
@@ -1409,6 +1427,16 @@ impl<'a> FnLowerer<'a> {
                     });
                     Ok((Operand::Copy(id), ty))
                 }
+                "map_new" => {
+                    let (key_ty, val_ty) = match expected {
+                        Some(Type::Map(k, v)) => ((**k).clone(), (**v).clone()),
+                        _ => (Type::Unknown, Type::Unknown),
+                    };
+                    let ty = Type::Map(Box::new(key_ty.clone()), Box::new(val_ty.clone()));
+                    let id =
+                        self.assign_to_new_local(Rvalue::MapNew { key_ty, val_ty }, ty.clone());
+                    Ok((Operand::Copy(id), ty))
+                }
                 _ => {
                     if let Some((fdef, raw_params, raw_ret)) =
                         self.prog.generic_fns.get(name).cloned()
@@ -1521,6 +1549,16 @@ impl<'a> FnLowerer<'a> {
             },
             Expr::Field { base, name, .. } => {
                 if let Expr::Ident(enum_name, _) = base.as_ref() {
+                    if enum_name == "Map" && name == "new" {
+                        let (key_ty, val_ty) = match expected {
+                            Some(Type::Map(k, v)) => ((**k).clone(), (**v).clone()),
+                            _ => (Type::Unknown, Type::Unknown),
+                        };
+                        let ty = Type::Map(Box::new(key_ty.clone()), Box::new(val_ty.clone()));
+                        let id =
+                            self.assign_to_new_local(Rvalue::MapNew { key_ty, val_ty }, ty.clone());
+                        return Ok((Operand::Copy(id), ty));
+                    }
                     if self.prog.generic_enums.contains_key(enum_name) {
                         let mangled = match expected {
                             Some(Type::Enum(m)) => m.clone(),
@@ -1582,6 +1620,55 @@ impl<'a> FnLowerer<'a> {
                     (Type::List(_), "len") => {
                         let id = self.assign_to_new_local(Rvalue::ListLen(b_op), Type::Int);
                         Ok((Operand::Copy(id), Type::Int))
+                    }
+                    (Type::Map(_, _), "len") => {
+                        let id = self.assign_to_new_local(Rvalue::MapLen(b_op), Type::Int);
+                        Ok((Operand::Copy(id), Type::Int))
+                    }
+                    (Type::Map(k, v), "set") => {
+                        let (k_op, _) = self.lower_expr(&args[0], Some(&k))?;
+                        let (v_op, _) = self.lower_expr(&args[1], Some(&v))?;
+                        self.push_stmt(MirStmt::MapSet {
+                            map: b_op,
+                            key: k_op,
+                            val: v_op,
+                        });
+                        Ok((Operand::Unit, Type::Unit))
+                    }
+                    (Type::Map(k, v), "get") => {
+                        let (k_op, _) = self.lower_expr(&args[0], Some(&k))?;
+                        let ty = Type::Option(v.clone());
+                        let id = self.assign_to_new_local(
+                            Rvalue::MapGet {
+                                base: b_op,
+                                key: k_op,
+                                val_ty: (*v).clone(),
+                            },
+                            ty.clone(),
+                        );
+                        Ok((Operand::Copy(id), ty))
+                    }
+                    (Type::Map(k, _), "contains") => {
+                        let (k_op, _) = self.lower_expr(&args[0], Some(&k))?;
+                        let id = self.assign_to_new_local(
+                            Rvalue::MapContains {
+                                base: b_op,
+                                key: k_op,
+                            },
+                            Type::Bool,
+                        );
+                        Ok((Operand::Copy(id), Type::Bool))
+                    }
+                    (Type::Map(k, _), "keys") => {
+                        let ty = Type::List(k.clone());
+                        let id = self.assign_to_new_local(
+                            Rvalue::MapKeys {
+                                base: b_op,
+                                key_ty: (*k).clone(),
+                            },
+                            ty.clone(),
+                        );
+                        Ok((Operand::Copy(id), ty))
                     }
                     (Type::String, "len") => {
                         let id = self.assign_to_new_local(Rvalue::StringLen(b_op), Type::Int);
@@ -2201,7 +2288,7 @@ fn has_type_param(ty: &Type) -> bool {
     match ty {
         Type::Param(_) => true,
         Type::List(t) | Type::Option(t) => has_type_param(t),
-        Type::Result(o, e) => has_type_param(o) || has_type_param(e),
+        Type::Result(o, e) | Type::Map(o, e) => has_type_param(o) || has_type_param(e),
         Type::GenericStruct(_, a) | Type::GenericEnum(_, a) => a.iter().any(has_type_param),
         _ => false,
     }
@@ -2216,7 +2303,8 @@ impl<'a> FnLowerer<'a> {
             (Type::List(p), Type::List(a)) | (Type::Option(p), Type::Option(a)) => {
                 self.infer_call_subst(p, a, subst);
             }
-            (Type::Result(po, pe), Type::Result(ao, ae)) => {
+            (Type::Result(po, pe), Type::Result(ao, ae))
+            | (Type::Map(po, pe), Type::Map(ao, ae)) => {
                 self.infer_call_subst(po, ao, subst);
                 self.infer_call_subst(pe, ae, subst);
             }
@@ -2251,6 +2339,7 @@ fn mangle_type_arg(ty: &Type) -> String {
         Type::String => "String".to_string(),
         Type::Unit => "Unit".to_string(),
         Type::List(t) => format!("List_{}", mangle_type_arg(t)),
+        Type::Map(k, v) => format!("Map_{}_{}", mangle_type_arg(k), mangle_type_arg(v)),
         Type::Option(t) => format!("Option_{}", mangle_type_arg(t)),
         Type::Result(o, e) => format!("Result_{}_{}", mangle_type_arg(o), mangle_type_arg(e)),
         Type::Struct(n) | Type::Enum(n) | Type::Param(n) => n.clone(),
@@ -2268,6 +2357,10 @@ fn subst_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
     match ty {
         Type::Param(p) => subst.get(p).cloned().unwrap_or(Type::Unknown),
         Type::List(t) => Type::List(Box::new(subst_type(t, subst))),
+        Type::Map(k, v) => Type::Map(
+            Box::new(subst_type(k, subst)),
+            Box::new(subst_type(v, subst)),
+        ),
         Type::Option(t) => Type::Option(Box::new(subst_type(t, subst))),
         Type::Result(o, e) => Type::Result(
             Box::new(subst_type(o, subst)),
@@ -2285,7 +2378,7 @@ fn infer_subst_mir(pat: &Type, actual: &Type, subst: &mut HashMap<String, Type>)
         (Type::List(p), Type::List(a)) | (Type::Option(p), Type::Option(a)) => {
             infer_subst_mir(p, a, subst);
         }
-        (Type::Result(po, pe), Type::Result(ao, ae)) => {
+        (Type::Result(po, pe), Type::Result(ao, ae)) | (Type::Map(po, pe), Type::Map(ao, ae)) => {
             infer_subst_mir(po, ao, subst);
             infer_subst_mir(pe, ae, subst);
         }
