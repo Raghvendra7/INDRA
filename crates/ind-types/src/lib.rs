@@ -1264,6 +1264,21 @@ impl Checker {
                     },
                     (Type::List(inner), "filter") => Type::List(inner),
                     (Type::List(_), "fold") => arg_tys.first().cloned().unwrap_or(Type::Unknown),
+                    (Type::List(_), "any") | (Type::List(_), "all") => Type::Bool,
+                    (Type::List(inner), "find") => Type::Option(inner),
+                    (Type::List(_), "join") => {
+                        if let Some(arg_ty) = arg_tys.first() {
+                            if !types_compatible(&Type::String, arg_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `String`, found `{arg_ty}`"),
+                                    args[0].span(),
+                                ));
+                            }
+                        }
+                        Type::String
+                    }
+                    (Type::String, "to_upper") | (Type::String, "to_lower") => Type::String,
                     (Type::Map(k, v), "set") => {
                         if let Some(k_ty) = arg_tys.first() {
                             if !types_compatible(&k, k_ty) {

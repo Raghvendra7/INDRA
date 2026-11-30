@@ -2332,6 +2332,250 @@ impl<'a> FnLowerer<'a> {
                         self.switch_to(merge_bb);
                         Ok((Operand::Copy(out_id), *ok))
                     }
+                    (Type::String, "to_upper") => {
+                        let id =
+                            self.assign_to_new_local(Rvalue::StringToUpper(b_op), Type::String);
+                        Ok((Operand::Copy(id), Type::String))
+                    }
+                    (Type::String, "to_lower") => {
+                        let id =
+                            self.assign_to_new_local(Rvalue::StringToLower(b_op), Type::String);
+                        Ok((Operand::Copy(id), Type::String))
+                    }
+                    (Type::List(_), "join") => {
+                        let (sep_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                        let id = self.assign_to_new_local(
+                            Rvalue::ListJoin {
+                                base: b_op,
+                                sep: sep_op,
+                            },
+                            Type::String,
+                        );
+                        Ok((Operand::Copy(id), Type::String))
+                    }
+                    (Type::List(inner), "any") => {
+                        let (fn_op, _) = self.lower_expr(&args[0], None)?;
+                        let len_id =
+                            self.assign_to_new_local(Rvalue::ListLen(b_op.clone()), Type::Int);
+                        let idx_id = self.alloc_local(None, Type::Int);
+                        self.push_stmt(MirStmt::Assign(idx_id, Rvalue::Use(Operand::Int(0))));
+                        let res_id = self.alloc_local(None, Type::Bool);
+                        self.push_stmt(MirStmt::Assign(res_id, Rvalue::Use(Operand::Bool(false))));
+                        let head_bb = self.new_block();
+                        let body_bb = self.new_block();
+                        let found_bb = self.new_block();
+                        let step_bb = self.new_block();
+                        let exit_bb = self.new_block();
+                        self.terminate(Terminator::Goto(head_bb));
+
+                        self.switch_to(head_bb);
+                        let cond_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Lt,
+                                left: Operand::Copy(idx_id),
+                                right: Operand::Copy(len_id),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Copy(cond_id),
+                            then_bb: body_bb,
+                            else_bb: exit_bb,
+                        });
+
+                        self.switch_to(body_bb);
+                        let item_id = self.assign_to_new_local(
+                            Rvalue::ListIndex {
+                                base: b_op,
+                                index: Operand::Copy(idx_id),
+                            },
+                            (*inner).clone(),
+                        );
+                        let (pred_op, _) = self.emit_closure_call(
+                            fn_op,
+                            vec![(Operand::Copy(item_id), *inner)],
+                            Type::Bool,
+                        )?;
+                        self.terminate(Terminator::Branch {
+                            cond: pred_op,
+                            then_bb: found_bb,
+                            else_bb: step_bb,
+                        });
+
+                        self.switch_to(found_bb);
+                        self.push_stmt(MirStmt::Assign(res_id, Rvalue::Use(Operand::Bool(true))));
+                        self.terminate(Terminator::Goto(exit_bb));
+
+                        self.switch_to(step_bb);
+                        let next_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: Operand::Copy(idx_id),
+                                right: Operand::Int(1),
+                                ty: Type::Int,
+                            },
+                            Type::Int,
+                        );
+                        self.push_stmt(MirStmt::Assign(
+                            idx_id,
+                            Rvalue::Use(Operand::Copy(next_id)),
+                        ));
+                        self.terminate(Terminator::Goto(head_bb));
+
+                        self.switch_to(exit_bb);
+                        Ok((Operand::Copy(res_id), Type::Bool))
+                    }
+                    (Type::List(inner), "all") => {
+                        let (fn_op, _) = self.lower_expr(&args[0], None)?;
+                        let len_id =
+                            self.assign_to_new_local(Rvalue::ListLen(b_op.clone()), Type::Int);
+                        let idx_id = self.alloc_local(None, Type::Int);
+                        self.push_stmt(MirStmt::Assign(idx_id, Rvalue::Use(Operand::Int(0))));
+                        let res_id = self.alloc_local(None, Type::Bool);
+                        self.push_stmt(MirStmt::Assign(res_id, Rvalue::Use(Operand::Bool(true))));
+                        let head_bb = self.new_block();
+                        let body_bb = self.new_block();
+                        let fail_bb = self.new_block();
+                        let step_bb = self.new_block();
+                        let exit_bb = self.new_block();
+                        self.terminate(Terminator::Goto(head_bb));
+
+                        self.switch_to(head_bb);
+                        let cond_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Lt,
+                                left: Operand::Copy(idx_id),
+                                right: Operand::Copy(len_id),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Copy(cond_id),
+                            then_bb: body_bb,
+                            else_bb: exit_bb,
+                        });
+
+                        self.switch_to(body_bb);
+                        let item_id = self.assign_to_new_local(
+                            Rvalue::ListIndex {
+                                base: b_op,
+                                index: Operand::Copy(idx_id),
+                            },
+                            (*inner).clone(),
+                        );
+                        let (pred_op, _) = self.emit_closure_call(
+                            fn_op,
+                            vec![(Operand::Copy(item_id), *inner)],
+                            Type::Bool,
+                        )?;
+                        self.terminate(Terminator::Branch {
+                            cond: pred_op,
+                            then_bb: step_bb,
+                            else_bb: fail_bb,
+                        });
+
+                        self.switch_to(fail_bb);
+                        self.push_stmt(MirStmt::Assign(res_id, Rvalue::Use(Operand::Bool(false))));
+                        self.terminate(Terminator::Goto(exit_bb));
+
+                        self.switch_to(step_bb);
+                        let next_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: Operand::Copy(idx_id),
+                                right: Operand::Int(1),
+                                ty: Type::Int,
+                            },
+                            Type::Int,
+                        );
+                        self.push_stmt(MirStmt::Assign(
+                            idx_id,
+                            Rvalue::Use(Operand::Copy(next_id)),
+                        ));
+                        self.terminate(Terminator::Goto(head_bb));
+
+                        self.switch_to(exit_bb);
+                        Ok((Operand::Copy(res_id), Type::Bool))
+                    }
+                    (Type::List(inner), "find") => {
+                        let (fn_op, _) = self.lower_expr(&args[0], None)?;
+                        let opt_ty = Type::Option(inner.clone());
+                        let len_id =
+                            self.assign_to_new_local(Rvalue::ListLen(b_op.clone()), Type::Int);
+                        let idx_id = self.alloc_local(None, Type::Int);
+                        self.push_stmt(MirStmt::Assign(idx_id, Rvalue::Use(Operand::Int(0))));
+                        let res_id = self.alloc_local(None, opt_ty.clone());
+                        self.push_stmt(MirStmt::Assign(res_id, Rvalue::OptionNone(opt_ty.clone())));
+                        let head_bb = self.new_block();
+                        let body_bb = self.new_block();
+                        let found_bb = self.new_block();
+                        let step_bb = self.new_block();
+                        let exit_bb = self.new_block();
+                        self.terminate(Terminator::Goto(head_bb));
+
+                        self.switch_to(head_bb);
+                        let cond_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Lt,
+                                left: Operand::Copy(idx_id),
+                                right: Operand::Copy(len_id),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Copy(cond_id),
+                            then_bb: body_bb,
+                            else_bb: exit_bb,
+                        });
+
+                        self.switch_to(body_bb);
+                        let item_id = self.assign_to_new_local(
+                            Rvalue::ListIndex {
+                                base: b_op,
+                                index: Operand::Copy(idx_id),
+                            },
+                            (*inner).clone(),
+                        );
+                        let (pred_op, _) = self.emit_closure_call(
+                            fn_op,
+                            vec![(Operand::Copy(item_id), *inner)],
+                            Type::Bool,
+                        )?;
+                        self.terminate(Terminator::Branch {
+                            cond: pred_op,
+                            then_bb: found_bb,
+                            else_bb: step_bb,
+                        });
+
+                        self.switch_to(found_bb);
+                        self.push_stmt(MirStmt::Assign(
+                            res_id,
+                            Rvalue::OptionSome(Operand::Copy(item_id), opt_ty.clone()),
+                        ));
+                        self.terminate(Terminator::Goto(exit_bb));
+
+                        self.switch_to(step_bb);
+                        let next_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: Operand::Copy(idx_id),
+                                right: Operand::Int(1),
+                                ty: Type::Int,
+                            },
+                            Type::Int,
+                        );
+                        self.push_stmt(MirStmt::Assign(
+                            idx_id,
+                            Rvalue::Use(Operand::Copy(next_id)),
+                        ));
+                        self.terminate(Terminator::Goto(head_bb));
+
+                        self.switch_to(exit_bb);
+                        Ok((Operand::Copy(res_id), opt_ty))
+                    }
                     (Type::List(_), "len") => {
                         let id = self.assign_to_new_local(Rvalue::ListLen(b_op), Type::Int);
                         Ok((Operand::Copy(id), Type::Int))

@@ -119,6 +119,12 @@ pub enum Rvalue {
         base: Operand,
         sub: Operand,
     },
+    StringToUpper(Operand),
+    StringToLower(Operand),
+    ListJoin {
+        base: Operand,
+        sep: Operand,
+    },
     StringInterp(Vec<MirStrPart>),
     EnumTag(Operand),
     VariantPayload {

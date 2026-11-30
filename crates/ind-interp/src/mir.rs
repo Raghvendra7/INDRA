@@ -530,6 +530,33 @@ impl<'a> MirInterp<'a> {
                 };
                 Ok(Value::Bool(s.contains(needle.as_str())))
             }
+            Rvalue::StringToUpper(base) => {
+                let Value::String(s) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("to_upper on non-String"));
+                };
+                Ok(Value::String(s.to_uppercase()))
+            }
+            Rvalue::StringToLower(base) => {
+                let Value::String(s) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("to_lower on non-String"));
+                };
+                Ok(Value::String(s.to_lowercase()))
+            }
+            Rvalue::ListJoin { base, sep } => {
+                let Value::List(items) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("join on non-List"));
+                };
+                let Value::String(sep_s) = self.eval_op(sep, locals)? else {
+                    return Err(RuntimeError::err("join sep must be String"));
+                };
+                let parts: Vec<String> = items
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect();
+                Ok(Value::String(parts.join(&sep_s)))
+            }
             Rvalue::StringInterp(parts) => {
                 let mut out = String::new();
                 for p in parts {

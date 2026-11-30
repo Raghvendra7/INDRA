@@ -1,0 +1,13 @@
+fn main() {
+    let nums = [2, 4, 6, 9, 10]
+    print(nums.any(|x: Int| x > 8))
+    print(nums.all(|x: Int| x % 2 == 0))
+    print(nums.find(|x: Int| x > 5).unwrap_or(-1))
+    print(nums.find(|x: Int| x > 100).is_none())
+
+    let words = ["Indra", "Lang", "2026"]
+    let joined = words.join("-")
+    print(joined)
+    print(joined.to_upper())
+    print(joined.to_lower())
+}

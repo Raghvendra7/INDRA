@@ -897,6 +897,11 @@ impl<'a> MirCodegen<'a> {
             Rvalue::StringContains { base, sub } => {
                 format!("ind_str_contains({}, {})", emit_op(base), emit_op(sub))
             }
+            Rvalue::StringToUpper(base) => format!("ind_str_upper({})", emit_op(base)),
+            Rvalue::StringToLower(base) => format!("ind_str_lower({})", emit_op(base)),
+            Rvalue::ListJoin { base, sep } => {
+                format!("ind_list_join({}, {})", emit_op(base), emit_op(sep))
+            }
             Rvalue::StringInterp(parts) => {
                 if parts.is_empty() {
                     "ind_str_lit(\"\")".to_string()
@@ -956,7 +961,54 @@ fn emit_op(op: &Operand) -> String {
 }
 
 const RC_RUNTIME: &str = r#"
+#include <ctype.h>
 #include <pthread.h>
+
+static IndStr ind_str_upper(IndStr s) {
+    char* buf = (char*)malloc(s->len + 1);
+    if (!buf) ind_panic("out of memory");
+    for (size_t i = 0; i < s->len; i++) buf[i] = (char)toupper((unsigned char)s->data[i]);
+    buf[s->len] = '\0';
+    IndStr res = ind_str_slice(buf, s->len);
+    free(buf);
+    return res;
+}
+
+static IndStr ind_str_lower(IndStr s) {
+    char* buf = (char*)malloc(s->len + 1);
+    if (!buf) ind_panic("out of memory");
+    for (size_t i = 0; i < s->len; i++) buf[i] = (char)tolower((unsigned char)s->data[i]);
+    buf[s->len] = '\0';
+    IndStr res = ind_str_slice(buf, s->len);
+    free(buf);
+    return res;
+}
+
+static IndStr ind_list_join(IndList l, IndStr sep) {
+    if (l->len == 0) return ind_str_lit("");
+    size_t total = 0;
+    for (size_t i = 0; i < l->len; i++) {
+        IndStr item = *(IndStr*)(l->data + i * l->elem_size);
+        total += item->len;
+        if (i + 1 < l->len) total += sep->len;
+    }
+    char* buf = (char*)malloc(total + 1);
+    if (!buf) ind_panic("out of memory");
+    size_t pos = 0;
+    for (size_t i = 0; i < l->len; i++) {
+        IndStr item = *(IndStr*)(l->data + i * l->elem_size);
+        memcpy(buf + pos, item->data, item->len);
+        pos += item->len;
+        if (i + 1 < l->len) {
+            memcpy(buf + pos, sep->data, sep->len);
+            pos += sep->len;
+        }
+    }
+    buf[pos] = '\0';
+    IndStr res = ind_str_slice(buf, pos);
+    free(buf);
+    return res;
+}
 
 static void ind_str_retain(IndStr s) {
     if (s) s->rc++;
