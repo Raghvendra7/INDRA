@@ -169,6 +169,7 @@ impl Codegen {
             | Type::Param(_)
             | Type::Task(_)
             | Type::Channel(_)
+            | Type::Set(_)
             | Type::Fn(_, _) => "int64_t".to_string(),
         }
     }
@@ -1094,6 +1095,7 @@ fn mangle_type(ty: &Type) -> String {
         Type::Unit => "Unit".to_string(),
         Type::List(t) => format!("List_{}", mangle_type(t)),
         Type::Map(k, v) => format!("Map_{}_{}", mangle_type(k), mangle_type(v)),
+        Type::Set(t) => format!("Set_{}", mangle_type(t)),
         Type::Task(t) => format!("Task_{}", mangle_type(t)),
         Type::Channel(t) => format!("Channel_{}", mangle_type(t)),
         Type::Option(t) => format!("IndOpt_{}", mangle_type(t)),

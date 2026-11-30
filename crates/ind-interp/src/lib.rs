@@ -30,6 +30,7 @@ pub enum Value {
     },
     List(Arc<Mutex<Vec<Value>>>),
     Map(Arc<Mutex<Vec<(Value, Value)>>>),
+    Set(Arc<Mutex<Vec<Value>>>),
     Closure {
         func: String,
         captures: Vec<Value>,
@@ -74,6 +75,9 @@ impl PartialEq for Value {
             (Value::Map(a), Value::Map(b)) => {
                 Arc::ptr_eq(a, b) || *a.lock().unwrap() == *b.lock().unwrap()
             }
+            (Value::Set(a), Value::Set(b)) => {
+                Arc::ptr_eq(a, b) || *a.lock().unwrap() == *b.lock().unwrap()
+            }
             (
                 Value::Closure {
                     func: fa,
@@ -105,6 +109,7 @@ impl fmt::Display for Value {
             } => write!(f, "{enum_name}.{variant}"),
             Value::List(items) => write!(f, "<list len={}>", items.lock().unwrap().len()),
             Value::Map(items) => write!(f, "<map len={}>", items.lock().unwrap().len()),
+            Value::Set(items) => write!(f, "<set len={}>", items.lock().unwrap().len()),
             Value::Closure { func, .. } => write!(f, "<fn {func}>"),
             Value::Task(_) => write!(f, "<task>"),
             Value::Channel(_) => write!(f, "<channel>"),

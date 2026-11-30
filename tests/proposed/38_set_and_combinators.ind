@@ -1,0 +1,26 @@
+fn main() {
+    let s = Set.new()
+    s.insert("alpha")
+    s.insert("beta")
+    s.insert("alpha")
+    print(s.len())
+    print(s.contains("beta"))
+    print(s.remove("beta"))
+    print(s.contains("beta"))
+    let items = s.to_list()
+    print(items.len())
+
+    let a: Option<Int> = Some(21)
+    let b: Option<Int> = None
+    print(a.is_some())
+    print(b.is_none())
+    print(a.map(|x: Int| x * 2).unwrap_or(0))
+    print(b.map(|x: Int| x * 2).unwrap_or(99))
+
+    let ok_v: Result<Int, String> = Ok(7)
+    let err_v: Result<Int, String> = Err("nope")
+    print(ok_v.is_ok())
+    print(err_v.is_err())
+    print(ok_v.unwrap_or(0))
+    print(err_v.unwrap_or(42))
+}

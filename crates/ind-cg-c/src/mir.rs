@@ -58,7 +58,7 @@ impl<'a> MirCodegen<'a> {
             Type::String => "IndStr".to_string(),
             Type::Unit => "void".to_string(),
             Type::List(_) => "IndList".to_string(),
-            Type::Map(_, _) => "IndMap".to_string(),
+            Type::Map(_, _) | Type::Set(_) => "IndMap".to_string(),
             Type::Task(_) => "IndTask".to_string(),
             Type::Channel(_) => "IndChan".to_string(),
             Type::Fn(_, _) => "IndClosure".to_string(),
@@ -444,6 +444,65 @@ impl<'a> MirCodegen<'a> {
                     "    {{ {ecty} _ctmp = {vop}; ind_chan_send({chop}, &_ctmp); }}"
                 );
             }
+            MirStmt::Assign(id, Rvalue::SetNew(elem_ty)) => {
+                let lname = local_name(*id);
+                let ecty = self.c_field_type(elem_ty);
+                let str_elem = if *elem_ty == Type::String { 1 } else { 0 };
+                let _ = writeln!(
+                    out,
+                    "    {lname} = ind_map_new(sizeof({ecty}), 1, {str_elem});"
+                );
+            }
+            MirStmt::SetInsert { set, item } => {
+                let sop = emit_op(set);
+                let iop = emit_op(item);
+                let elem_ty = match set {
+                    Operand::Copy(sid) => match &f.locals[sid.0].ty {
+                        Type::Set(t) => (**t).clone(),
+                        _ => Type::Int,
+                    },
+                    _ => Type::Int,
+                };
+                let ecty = self.c_field_type(&elem_ty);
+                let _ = writeln!(
+                    out,
+                    "    {{ {ecty} _sk = {iop}; char _sv = 1; ind_map_set({sop}, &_sk, &_sv); }}"
+                );
+            }
+            MirStmt::Assign(id, Rvalue::SetContains { base, item }) => {
+                let lname = local_name(*id);
+                let bop = emit_op(base);
+                let iop = emit_op(item);
+                let elem_ty = match base {
+                    Operand::Copy(sid) => match &f.locals[sid.0].ty {
+                        Type::Set(t) => (**t).clone(),
+                        _ => Type::Int,
+                    },
+                    _ => Type::Int,
+                };
+                let ecty = self.c_field_type(&elem_ty);
+                let _ = writeln!(
+                    out,
+                    "    {{ {ecty} _sk = {iop}; {lname} = ind_map_contains({bop}, &_sk); }}"
+                );
+            }
+            MirStmt::Assign(id, Rvalue::SetRemove { base, item }) => {
+                let lname = local_name(*id);
+                let bop = emit_op(base);
+                let iop = emit_op(item);
+                let elem_ty = match base {
+                    Operand::Copy(sid) => match &f.locals[sid.0].ty {
+                        Type::Set(t) => (**t).clone(),
+                        _ => Type::Int,
+                    },
+                    _ => Type::Int,
+                };
+                let ecty = self.c_field_type(&elem_ty);
+                let _ = writeln!(
+                    out,
+                    "    {{ {ecty} _sk = {iop}; {lname} = ind_map_remove({bop}, &_sk); }}"
+                );
+            }
             MirStmt::Assign(id, Rvalue::MapNew { key_ty, val_ty }) => {
                 let lname = local_name(*id);
                 let kcty = self.c_type(key_ty);
@@ -616,7 +675,7 @@ impl<'a> MirCodegen<'a> {
                     Type::List(_) => {
                         let _ = writeln!(out, "    ind_list_retain({lname});");
                     }
-                    Type::Map(_, _) => {
+                    Type::Map(_, _) | Type::Set(_) => {
                         let _ = writeln!(out, "    ind_map_retain({lname});");
                     }
                     Type::Fn(_, _) => {
@@ -640,7 +699,7 @@ impl<'a> MirCodegen<'a> {
                     Type::List(_) => {
                         let _ = writeln!(out, "    ind_list_release({lname});");
                     }
-                    Type::Map(_, _) => {
+                    Type::Map(_, _) | Type::Set(_) => {
                         let _ = writeln!(out, "    ind_map_release({lname});");
                     }
                     Type::Fn(_, _) => {
@@ -794,7 +853,12 @@ impl<'a> MirCodegen<'a> {
             | Rvalue::Spawn { .. }
             | Rvalue::TaskJoin { .. }
             | Rvalue::ChannelNew(_)
-            | Rvalue::ChannelRecv { .. } => unreachable!("handled in emit_stmt"),
+            | Rvalue::ChannelRecv { .. }
+            | Rvalue::SetNew(_)
+            | Rvalue::SetContains { .. }
+            | Rvalue::SetRemove { .. } => unreachable!("handled in emit_stmt"),
+            Rvalue::SetLen(base) => format!("((int64_t)({})->len)", emit_op(base)),
+            Rvalue::SetToList { base, .. } => format!("ind_map_keys({})", emit_op(base)),
             Rvalue::MapLen(base) => format!("((int64_t)({})->len)", emit_op(base)),
             Rvalue::MapKeys { base, .. } => format!("ind_map_keys({})", emit_op(base)),
             Rvalue::ListIndex { base, index } => {
@@ -1165,6 +1229,18 @@ static void* ind_map_get_ptr(IndMap m, const void* key) {
 
 static bool ind_map_contains(IndMap m, const void* key) {
     return ind_map_find(m, key) >= 0;
+}
+
+static bool ind_map_remove(IndMap m, const void* key) {
+    int64_t idx = ind_map_find(m, key);
+    if (idx < 0) return false;
+    size_t i = (size_t)idx;
+    if (i + 1 < m->len) {
+        memmove(m->keys + i * m->key_size, m->keys + (i + 1) * m->key_size, (m->len - i - 1) * m->key_size);
+        memmove(m->vals + i * m->val_size, m->vals + (i + 1) * m->val_size, (m->len - i - 1) * m->val_size);
+    }
+    m->len--;
+    return true;
 }
 
 static IndList ind_map_keys(IndMap m) {

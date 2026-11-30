@@ -147,6 +147,20 @@ pub enum Rvalue {
         ch: Operand,
         elem_ty: Type,
     },
+    SetNew(Type),
+    SetContains {
+        base: Operand,
+        item: Operand,
+    },
+    SetRemove {
+        base: Operand,
+        item: Operand,
+    },
+    SetLen(Operand),
+    SetToList {
+        base: Operand,
+        elem_ty: Type,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +190,10 @@ pub enum MirStmt {
         ch: Operand,
         val: Operand,
         elem_ty: Type,
+    },
+    SetInsert {
+        set: Operand,
+        item: Operand,
     },
     Print(Operand, Type),
     Panic(Operand),
@@ -225,6 +243,7 @@ pub fn is_refcounted(ty: &Type) -> bool {
         Type::String
             | Type::List(_)
             | Type::Map(_, _)
+            | Type::Set(_)
             | Type::Fn(_, _)
             | Type::Task(_)
             | Type::Channel(_)

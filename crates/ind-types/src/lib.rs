@@ -19,6 +19,7 @@ pub enum Type {
     Unit,
     List(Box<Type>),
     Map(Box<Type>, Box<Type>),
+    Set(Box<Type>),
     Task(Box<Type>),
     Channel(Box<Type>),
     Option(Box<Type>),
@@ -42,6 +43,7 @@ impl fmt::Display for Type {
             Type::Unit => write!(f, "()"),
             Type::List(t) => write!(f, "List<{t}>"),
             Type::Map(k, v) => write!(f, "Map<{k}, {v}>"),
+            Type::Set(t) => write!(f, "Set<{t}>"),
             Type::Task(t) => write!(f, "Task<{t}>"),
             Type::Channel(t) => write!(f, "Channel<{t}>"),
             Type::Option(t) => write!(f, "Option<{t}>"),
@@ -148,6 +150,7 @@ impl Checker {
                     Box::new(self.resolve_type(&args[0])),
                     Box::new(self.resolve_type(&args[1])),
                 ),
+                "Set" if args.len() == 1 => Type::Set(Box::new(self.resolve_type(&args[0]))),
                 "Task" if args.len() == 1 => Type::Task(Box::new(self.resolve_type(&args[0]))),
                 "Channel" if args.len() == 1 => {
                     Type::Channel(Box::new(self.resolve_type(&args[0])))
@@ -1037,6 +1040,7 @@ impl Checker {
                     Type::Result(Box::new(Type::Int), Box::new(Type::String))
                 }
                 "map_new" => Type::Map(Box::new(Type::Unknown), Box::new(Type::Unknown)),
+                "set_new" => Type::Set(Box::new(Type::Unknown)),
                 "channel_new" => Type::Channel(Box::new(Type::Unknown)),
                 "spawn" => {
                     if let Some(Type::Fn(params, ret)) = arg_tys.first() {
@@ -1140,6 +1144,9 @@ impl Checker {
                     if enum_name == "Map" && name == "new" {
                         return Type::Map(Box::new(Type::Unknown), Box::new(Type::Unknown));
                     }
+                    if enum_name == "Set" && name == "new" {
+                        return Type::Set(Box::new(Type::Unknown));
+                    }
                     if enum_name == "Channel" && name == "new" {
                         return Type::Channel(Box::new(Type::Unknown));
                     }
@@ -1163,9 +1170,10 @@ impl Checker {
                 }
                 let bty = self.check_expr(base);
                 match (bty, name.as_str()) {
-                    (Type::List(_), "len") | (Type::Map(_, _), "len") | (Type::String, "len") => {
-                        Type::Int
-                    }
+                    (Type::List(_), "len")
+                    | (Type::Map(_, _), "len")
+                    | (Type::Set(_), "len")
+                    | (Type::String, "len") => Type::Int,
                     (Type::String, "lines") => Type::List(Box::new(Type::String)),
                     (Type::String, "trim") => Type::String,
                     (Type::String, "split") => {
@@ -1306,6 +1314,64 @@ impl Checker {
                         Type::Unit
                     }
                     (Type::Channel(inner), "recv") => *inner,
+                    (Type::Set(inner), "insert") => {
+                        if let Some(arg_ty) = arg_tys.first() {
+                            if !types_compatible(&inner, arg_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `{inner}`, found `{arg_ty}`"),
+                                    args[0].span(),
+                                ));
+                            }
+                        }
+                        Type::Unit
+                    }
+                    (Type::Set(inner), "contains") | (Type::Set(inner), "remove") => {
+                        if let Some(arg_ty) = arg_tys.first() {
+                            if !types_compatible(&inner, arg_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `{inner}`, found `{arg_ty}`"),
+                                    args[0].span(),
+                                ));
+                            }
+                        }
+                        Type::Bool
+                    }
+                    (Type::Set(inner), "to_list") => Type::List(inner),
+                    (Type::Option(_), "is_some") | (Type::Option(_), "is_none") => Type::Bool,
+                    (Type::Option(inner), "unwrap_or") => {
+                        if let Some(arg_ty) = arg_tys.first() {
+                            if !types_compatible(&inner, arg_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `{inner}`, found `{arg_ty}`"),
+                                    args[0].span(),
+                                ));
+                            }
+                        }
+                        *inner
+                    }
+                    (Type::Option(_), "map") => {
+                        if let Some(Type::Fn(_, ret)) = arg_tys.first() {
+                            Type::Option(ret.clone())
+                        } else {
+                            Type::Option(Box::new(Type::Unknown))
+                        }
+                    }
+                    (Type::Result(_, _), "is_ok") | (Type::Result(_, _), "is_err") => Type::Bool,
+                    (Type::Result(ok, _), "unwrap_or") => {
+                        if let Some(arg_ty) = arg_tys.first() {
+                            if !types_compatible(&ok, arg_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `{ok}`, found `{arg_ty}`"),
+                                    args[0].span(),
+                                ));
+                            }
+                        }
+                        *ok
+                    }
                     (Type::Unknown, _) => Type::Unknown,
                     (Type::Struct(ref tname), _) | (Type::Enum(ref tname), _) => {
                         if let Some(sig) = self.methods.get(&(tname.clone(), name.clone())).cloned()
@@ -1498,6 +1564,7 @@ fn types_compatible(a: &Type, b: &Type) -> bool {
     match (a, b) {
         (Type::Unknown, _) | (_, Type::Unknown) => true,
         (Type::List(x), Type::List(y))
+        | (Type::Set(x), Type::Set(y))
         | (Type::Task(x), Type::Task(y))
         | (Type::Channel(x), Type::Channel(y))
         | (Type::Option(x), Type::Option(y)) => types_compatible(x, y),
@@ -1524,6 +1591,7 @@ fn substitute_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
     match ty {
         Type::Param(p) => subst.get(p).cloned().unwrap_or(Type::Unknown),
         Type::List(t) => Type::List(Box::new(substitute_type(t, subst))),
+        Type::Set(t) => Type::Set(Box::new(substitute_type(t, subst))),
         Type::Task(t) => Type::Task(Box::new(substitute_type(t, subst))),
         Type::Channel(t) => Type::Channel(Box::new(substitute_type(t, subst))),
         Type::Map(k, v) => Type::Map(
@@ -1553,6 +1621,7 @@ fn infer_subst(pat: &Type, actual: &Type, subst: &mut HashMap<String, Type>) {
             subst.entry(p.clone()).or_insert_with(|| actual.clone());
         }
         (Type::List(p), Type::List(a))
+        | (Type::Set(p), Type::Set(a))
         | (Type::Task(p), Type::Task(a))
         | (Type::Channel(p), Type::Channel(a))
         | (Type::Option(p), Type::Option(a)) => {

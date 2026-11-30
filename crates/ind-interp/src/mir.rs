@@ -118,6 +118,16 @@ impl<'a> MirInterp<'a> {
                         mu.lock().unwrap().push_back(v);
                         cv.notify_one();
                     }
+                    MirStmt::SetInsert { set, item } => {
+                        let Value::Set(entries) = self.eval_op(set, &locals)? else {
+                            return Err(RuntimeError::err("insert on non-Set"));
+                        };
+                        let ival = self.eval_op(item, &locals)?;
+                        let mut guard = entries.lock().unwrap();
+                        if !guard.iter().any(|e| map_key_eq(e, &ival)) {
+                            guard.push(ival);
+                        }
+                    }
                     MirStmt::Print(op, _) => {
                         let val = self.eval_op(op, &locals)?;
                         println!("{val}");
@@ -623,6 +633,42 @@ impl<'a> MirInterp<'a> {
                     q = cv.wait(q).unwrap();
                 }
                 Ok(q.pop_front().unwrap())
+            }
+            Rvalue::SetNew(_) => Ok(Value::Set(Arc::new(Mutex::new(Vec::new())))),
+            Rvalue::SetContains { base, item } => {
+                let Value::Set(entries) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("contains on non-Set"));
+                };
+                let ival = self.eval_op(item, locals)?;
+                let found = entries.lock().unwrap().iter().any(|e| map_key_eq(e, &ival));
+                Ok(Value::Bool(found))
+            }
+            Rvalue::SetRemove { base, item } => {
+                let Value::Set(entries) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("remove on non-Set"));
+                };
+                let ival = self.eval_op(item, locals)?;
+                let mut guard = entries.lock().unwrap();
+                if let Some(pos) = guard.iter().position(|e| map_key_eq(e, &ival)) {
+                    guard.remove(pos);
+                    Ok(Value::Bool(true))
+                } else {
+                    Ok(Value::Bool(false))
+                }
+            }
+            Rvalue::SetLen(base) => {
+                let Value::Set(entries) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("len on non-Set"));
+                };
+                let len = entries.lock().unwrap().len() as i64;
+                Ok(Value::Int(len))
+            }
+            Rvalue::SetToList { base, .. } => {
+                let Value::Set(entries) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("to_list on non-Set"));
+                };
+                let items = entries.lock().unwrap().clone();
+                Ok(Value::List(Arc::new(Mutex::new(items))))
             }
         }
     }

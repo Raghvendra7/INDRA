@@ -149,6 +149,7 @@ impl ProgramLowerer {
                     Box::new(self.resolve_type(&args[0])),
                     Box::new(self.resolve_type(&args[1])),
                 ),
+                "Set" if args.len() == 1 => Type::Set(Box::new(self.resolve_type(&args[0]))),
                 "Task" if args.len() == 1 => Type::Task(Box::new(self.resolve_type(&args[0]))),
                 "Channel" if args.len() == 1 => {
                     Type::Channel(Box::new(self.resolve_type(&args[0])))
@@ -515,6 +516,43 @@ impl<'a> FnLowerer<'a> {
             .collect();
         for id in all {
             self.push_stmt(MirStmt::Release(id));
+        }
+    }
+
+    fn update_set_elem_ty(&mut self, set_id: LocalId, elem_ty: Type) {
+        let new_ty = Type::Set(Box::new(elem_ty.clone()));
+        let mut orig_id = set_id;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for bb in &self.blocks {
+                for stmt in &bb.stmts {
+                    if let MirStmt::Assign(id, Rvalue::Use(Operand::Copy(src))) = stmt {
+                        if *id == orig_id && *src != orig_id {
+                            orig_id = *src;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        self.locals[set_id.0].ty = new_ty.clone();
+        self.locals[orig_id.0].ty = new_ty.clone();
+        for scope in &mut self.scopes {
+            for (id, ty) in scope.values_mut() {
+                if *id == set_id || *id == orig_id {
+                    *ty = new_ty.clone();
+                }
+            }
+        }
+        for bb in &mut self.blocks {
+            for stmt in &mut bb.stmts {
+                if let MirStmt::Assign(id, Rvalue::SetNew(et)) = stmt {
+                    if (*id == set_id || *id == orig_id) && *et == Type::Unknown {
+                        *et = elem_ty.clone();
+                    }
+                }
+            }
         }
     }
 
@@ -1045,6 +1083,15 @@ impl<'a> FnLowerer<'a> {
                         let ty = Type::Map(Box::new(key_ty.clone()), Box::new(val_ty.clone()));
                         let id =
                             self.assign_to_new_local(Rvalue::MapNew { key_ty, val_ty }, ty.clone());
+                        return Ok((Operand::Copy(id), ty));
+                    }
+                    if enum_name == "Set" && name == "new" {
+                        let elem_ty = match expected {
+                            Some(Type::Set(inner)) => (**inner).clone(),
+                            _ => Type::Unknown,
+                        };
+                        let ty = Type::Set(Box::new(elem_ty.clone()));
+                        let id = self.assign_to_new_local(Rvalue::SetNew(elem_ty), ty.clone());
                         return Ok((Operand::Copy(id), ty));
                     }
                     if enum_name == "Channel" && name == "new" {
@@ -1619,6 +1666,15 @@ impl<'a> FnLowerer<'a> {
                         self.assign_to_new_local(Rvalue::MapNew { key_ty, val_ty }, ty.clone());
                     Ok((Operand::Copy(id), ty))
                 }
+                "set_new" => {
+                    let elem_ty = match expected {
+                        Some(Type::Set(inner)) => (**inner).clone(),
+                        _ => Type::Unknown,
+                    };
+                    let ty = Type::Set(Box::new(elem_ty.clone()));
+                    let id = self.assign_to_new_local(Rvalue::SetNew(elem_ty), ty.clone());
+                    Ok((Operand::Copy(id), ty))
+                }
                 "channel_new" => {
                     let elem_ty = match expected {
                         Some(Type::Channel(inner)) => (**inner).clone(),
@@ -1778,6 +1834,15 @@ impl<'a> FnLowerer<'a> {
                             self.assign_to_new_local(Rvalue::MapNew { key_ty, val_ty }, ty.clone());
                         return Ok((Operand::Copy(id), ty));
                     }
+                    if enum_name == "Set" && name == "new" {
+                        let elem_ty = match expected {
+                            Some(Type::Set(inner)) => (**inner).clone(),
+                            _ => Type::Unknown,
+                        };
+                        let ty = Type::Set(Box::new(elem_ty.clone()));
+                        let id = self.assign_to_new_local(Rvalue::SetNew(elem_ty), ty.clone());
+                        return Ok((Operand::Copy(id), ty));
+                    }
                     if enum_name == "Channel" && name == "new" {
                         let elem_ty = match expected {
                             Some(Type::Channel(inner)) => (**inner).clone(),
@@ -1898,6 +1963,224 @@ impl<'a> FnLowerer<'a> {
                             elem_ty.clone(),
                         );
                         Ok((Operand::Copy(id), elem_ty))
+                    }
+                    (Type::Set(_), "len") => {
+                        let id = self.assign_to_new_local(Rvalue::SetLen(b_op), Type::Int);
+                        Ok((Operand::Copy(id), Type::Int))
+                    }
+                    (Type::Set(inner), "insert") => {
+                        let hint = if *inner == Type::Unknown {
+                            None
+                        } else {
+                            Some((*inner).clone())
+                        };
+                        let (item_op, item_ty) = self.lower_expr(&args[0], hint.as_ref())?;
+                        if *inner == Type::Unknown {
+                            if let Operand::Copy(set_id) = &b_op {
+                                self.update_set_elem_ty(*set_id, item_ty);
+                            }
+                        }
+                        self.push_stmt(MirStmt::SetInsert {
+                            set: b_op,
+                            item: item_op,
+                        });
+                        Ok((Operand::Unit, Type::Unit))
+                    }
+                    (Type::Set(inner), "contains") => {
+                        let (item_op, _) = self.lower_expr(&args[0], Some(&inner))?;
+                        let id = self.assign_to_new_local(
+                            Rvalue::SetContains {
+                                base: b_op,
+                                item: item_op,
+                            },
+                            Type::Bool,
+                        );
+                        Ok((Operand::Copy(id), Type::Bool))
+                    }
+                    (Type::Set(inner), "remove") => {
+                        let (item_op, _) = self.lower_expr(&args[0], Some(&inner))?;
+                        let id = self.assign_to_new_local(
+                            Rvalue::SetRemove {
+                                base: b_op,
+                                item: item_op,
+                            },
+                            Type::Bool,
+                        );
+                        Ok((Operand::Copy(id), Type::Bool))
+                    }
+                    (Type::Set(inner), "to_list") => {
+                        let list_ty = Type::List(inner.clone());
+                        let id = self.assign_to_new_local(
+                            Rvalue::SetToList {
+                                base: b_op,
+                                elem_ty: *inner,
+                            },
+                            list_ty.clone(),
+                        );
+                        Ok((Operand::Copy(id), list_ty))
+                    }
+                    (Type::Option(_), "is_some") => {
+                        let tag_id = self.assign_to_new_local(Rvalue::EnumTag(b_op), Type::Int);
+                        let res_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Eq,
+                                left: Operand::Copy(tag_id),
+                                right: Operand::Int(1),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        Ok((Operand::Copy(res_id), Type::Bool))
+                    }
+                    (Type::Option(_), "is_none") => {
+                        let tag_id = self.assign_to_new_local(Rvalue::EnumTag(b_op), Type::Int);
+                        let res_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Eq,
+                                left: Operand::Copy(tag_id),
+                                right: Operand::Int(0),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        Ok((Operand::Copy(res_id), Type::Bool))
+                    }
+                    (Type::Option(inner), "unwrap_or") => {
+                        let tag_id =
+                            self.assign_to_new_local(Rvalue::EnumTag(b_op.clone()), Type::Int);
+                        let is_some = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Eq,
+                                left: Operand::Copy(tag_id),
+                                right: Operand::Int(1),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        let out_id = self.alloc_local(None, (*inner).clone());
+                        let some_bb = self.new_block();
+                        let none_bb = self.new_block();
+                        let merge_bb = self.new_block();
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Copy(is_some),
+                            then_bb: some_bb,
+                            else_bb: none_bb,
+                        });
+                        self.switch_to(some_bb);
+                        self.push_stmt(MirStmt::Assign(out_id, Rvalue::OptionVal(b_op)));
+                        self.terminate(Terminator::Goto(merge_bb));
+                        self.switch_to(none_bb);
+                        let (def_op, _) = self.lower_expr(&args[0], Some(&inner))?;
+                        self.push_stmt(MirStmt::Assign(out_id, Rvalue::Use(def_op)));
+                        self.terminate(Terminator::Goto(merge_bb));
+                        self.switch_to(merge_bb);
+                        Ok((Operand::Copy(out_id), *inner))
+                    }
+                    (Type::Option(inner), "map") => {
+                        let (fn_op, fn_ty) = self.lower_expr(&args[0], None)?;
+                        let ret_ty = match fn_ty {
+                            Type::Fn(_, r) => *r,
+                            _ => Type::Unknown,
+                        };
+                        let out_opt_ty = Type::Option(Box::new(ret_ty.clone()));
+                        let tag_id =
+                            self.assign_to_new_local(Rvalue::EnumTag(b_op.clone()), Type::Int);
+                        let is_some = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Eq,
+                                left: Operand::Copy(tag_id),
+                                right: Operand::Int(1),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        let out_id = self.alloc_local(None, out_opt_ty.clone());
+                        let some_bb = self.new_block();
+                        let none_bb = self.new_block();
+                        let merge_bb = self.new_block();
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Copy(is_some),
+                            then_bb: some_bb,
+                            else_bb: none_bb,
+                        });
+                        self.switch_to(some_bb);
+                        let inner_id =
+                            self.assign_to_new_local(Rvalue::OptionVal(b_op), (*inner).clone());
+                        let (mapped_op, _) = self.emit_closure_call(
+                            fn_op,
+                            vec![(Operand::Copy(inner_id), *inner)],
+                            ret_ty,
+                        )?;
+                        self.push_stmt(MirStmt::Assign(
+                            out_id,
+                            Rvalue::OptionSome(mapped_op, out_opt_ty.clone()),
+                        ));
+                        self.terminate(Terminator::Goto(merge_bb));
+                        self.switch_to(none_bb);
+                        self.push_stmt(MirStmt::Assign(
+                            out_id,
+                            Rvalue::OptionNone(out_opt_ty.clone()),
+                        ));
+                        self.terminate(Terminator::Goto(merge_bb));
+                        self.switch_to(merge_bb);
+                        Ok((Operand::Copy(out_id), out_opt_ty))
+                    }
+                    (Type::Result(_, _), "is_ok") => {
+                        let tag_id = self.assign_to_new_local(Rvalue::EnumTag(b_op), Type::Int);
+                        let res_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Eq,
+                                left: Operand::Copy(tag_id),
+                                right: Operand::Int(0),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        Ok((Operand::Copy(res_id), Type::Bool))
+                    }
+                    (Type::Result(_, _), "is_err") => {
+                        let tag_id = self.assign_to_new_local(Rvalue::EnumTag(b_op), Type::Int);
+                        let res_id = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Eq,
+                                left: Operand::Copy(tag_id),
+                                right: Operand::Int(1),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        Ok((Operand::Copy(res_id), Type::Bool))
+                    }
+                    (Type::Result(ok, _), "unwrap_or") => {
+                        let tag_id =
+                            self.assign_to_new_local(Rvalue::EnumTag(b_op.clone()), Type::Int);
+                        let is_ok = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Eq,
+                                left: Operand::Copy(tag_id),
+                                right: Operand::Int(0),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        let out_id = self.alloc_local(None, (*ok).clone());
+                        let ok_bb = self.new_block();
+                        let err_bb = self.new_block();
+                        let merge_bb = self.new_block();
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Copy(is_ok),
+                            then_bb: ok_bb,
+                            else_bb: err_bb,
+                        });
+                        self.switch_to(ok_bb);
+                        self.push_stmt(MirStmt::Assign(out_id, Rvalue::ResultOkVal(b_op)));
+                        self.terminate(Terminator::Goto(merge_bb));
+                        self.switch_to(err_bb);
+                        let (def_op, _) = self.lower_expr(&args[0], Some(&ok))?;
+                        self.push_stmt(MirStmt::Assign(out_id, Rvalue::Use(def_op)));
+                        self.terminate(Terminator::Goto(merge_bb));
+                        self.switch_to(merge_bb);
+                        Ok((Operand::Copy(out_id), *ok))
                     }
                     (Type::List(_), "len") => {
                         let id = self.assign_to_new_local(Rvalue::ListLen(b_op), Type::Int);
@@ -2729,6 +3012,7 @@ fn mangle_type_arg(ty: &Type) -> String {
         Type::Unit => "Unit".to_string(),
         Type::List(t) => format!("List_{}", mangle_type_arg(t)),
         Type::Map(k, v) => format!("Map_{}_{}", mangle_type_arg(k), mangle_type_arg(v)),
+        Type::Set(t) => format!("Set_{}", mangle_type_arg(t)),
         Type::Task(t) => format!("Task_{}", mangle_type_arg(t)),
         Type::Channel(t) => format!("Channel_{}", mangle_type_arg(t)),
         Type::Option(t) => format!("Option_{}", mangle_type_arg(t)),
