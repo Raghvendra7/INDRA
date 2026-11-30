@@ -79,6 +79,15 @@ pub enum Rvalue {
     ListLen(Operand),
     StringLen(Operand),
     StringLines(Operand),
+    StringTrim(Operand),
+    StringSplit {
+        base: Operand,
+        sep: Operand,
+    },
+    StringStartsWith {
+        base: Operand,
+        prefix: Operand,
+    },
     StringContains {
         base: Operand,
         sub: Operand,

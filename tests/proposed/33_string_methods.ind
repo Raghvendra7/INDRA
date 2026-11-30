@@ -1,0 +1,23 @@
+fn main() {
+    let raw = "  hello world \t\n";
+    assert(raw.trim() == "hello world");
+    assert("   ".trim() == "");
+
+    let s = "indra-lang";
+    assert(s.starts_with("indra"));
+    assert(!s.starts_with("lang"));
+    assert(s.starts_with(""));
+
+    let parts = "a,b,c".split(",");
+    assert(parts.len() == 3);
+    assert(parts[0] == "a");
+    assert(parts[1] == "b");
+    assert(parts[2] == "c");
+
+    let trimmed = "  alpha,beta,gamma  ".trim();
+    print(trimmed);
+    let starts = trimmed.starts_with("alpha");
+    print("{starts}");
+    let items = trimmed.split(",");
+    print("{items.len()}:{items[0]}:{items[1]}:{items[2]}");
+}

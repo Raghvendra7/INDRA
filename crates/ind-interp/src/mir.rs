@@ -345,6 +345,34 @@ impl<'a> MirInterp<'a> {
                 let lines = s.lines().map(|l| Value::String(l.to_string())).collect();
                 Ok(Value::List(Rc::new(RefCell::new(lines))))
             }
+            Rvalue::StringTrim(base) => {
+                let Value::String(s) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("trim on non-String"));
+                };
+                Ok(Value::String(s.trim().to_string()))
+            }
+            Rvalue::StringSplit { base, sep } => {
+                let Value::String(s) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("split on non-String"));
+                };
+                let Value::String(sep_s) = self.eval_op(sep, locals)? else {
+                    return Err(RuntimeError::err("split arg must be String"));
+                };
+                let parts = s
+                    .split(sep_s.as_str())
+                    .map(|p| Value::String(p.to_string()))
+                    .collect();
+                Ok(Value::List(Rc::new(RefCell::new(parts))))
+            }
+            Rvalue::StringStartsWith { base, prefix } => {
+                let Value::String(s) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("starts_with on non-String"));
+                };
+                let Value::String(pref) = self.eval_op(prefix, locals)? else {
+                    return Err(RuntimeError::err("starts_with arg must be String"));
+                };
+                Ok(Value::Bool(s.starts_with(pref.as_str())))
+            }
             Rvalue::StringContains { base, sub } => {
                 let Value::String(s) = self.eval_op(base, locals)? else {
                     return Err(RuntimeError::err("contains on non-String"));

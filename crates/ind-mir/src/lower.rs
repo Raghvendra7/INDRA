@@ -1581,6 +1581,33 @@ impl<'a> FnLowerer<'a> {
                         let id = self.assign_to_new_local(Rvalue::StringLines(b_op), ty.clone());
                         Ok((Operand::Copy(id), ty))
                     }
+                    (Type::String, "trim") => {
+                        let id = self.assign_to_new_local(Rvalue::StringTrim(b_op), Type::String);
+                        Ok((Operand::Copy(id), Type::String))
+                    }
+                    (Type::String, "split") => {
+                        let (sep_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                        let ty = Type::List(Box::new(Type::String));
+                        let id = self.assign_to_new_local(
+                            Rvalue::StringSplit {
+                                base: b_op,
+                                sep: sep_op,
+                            },
+                            ty.clone(),
+                        );
+                        Ok((Operand::Copy(id), ty))
+                    }
+                    (Type::String, "starts_with") => {
+                        let (prefix_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                        let id = self.assign_to_new_local(
+                            Rvalue::StringStartsWith {
+                                base: b_op,
+                                prefix: prefix_op,
+                            },
+                            Type::Bool,
+                        );
+                        Ok((Operand::Copy(id), Type::Bool))
+                    }
                     (Type::String, "contains") => {
                         let (sub_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
                         let id = self.assign_to_new_local(

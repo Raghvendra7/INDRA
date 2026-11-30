@@ -388,7 +388,7 @@ impl<'a> MirCodegen<'a> {
     fn emit_rvalue(
         &self,
         _out: &mut String,
-        _f: &MirFn,
+        f: &MirFn,
         rval: &Rvalue,
         dst_ty: &Type,
     ) -> Result<String, String> {
@@ -431,13 +431,27 @@ impl<'a> MirCodegen<'a> {
                     (BinaryOp::Gt, _) => format!("(({l}) > ({r}))"),
                     (BinaryOp::GtEq, _) => format!("(({l}) >= ({r}))"),
                     (BinaryOp::Eq, _) => {
-                        if matches!(left, Operand::Str(_)) {
+                        let is_str = matches!(left, Operand::Str(_))
+                            || matches!(right, Operand::Str(_))
+                            || matches!(left, Operand::Copy(id) if f.locals[id.0].ty == Type::String)
+                            || matches!(right, Operand::Copy(id) if f.locals[id.0].ty == Type::String);
+                        if is_str {
                             format!("ind_str_eq({l}, {r})")
                         } else {
                             format!("(({l}) == ({r}))")
                         }
                     }
-                    (BinaryOp::NotEq, _) => format!("(({l}) != ({r}))"),
+                    (BinaryOp::NotEq, _) => {
+                        let is_str = matches!(left, Operand::Str(_))
+                            || matches!(right, Operand::Str(_))
+                            || matches!(left, Operand::Copy(id) if f.locals[id.0].ty == Type::String)
+                            || matches!(right, Operand::Copy(id) if f.locals[id.0].ty == Type::String);
+                        if is_str {
+                            format!("(!ind_str_eq({l}, {r}))")
+                        } else {
+                            format!("(({l}) != ({r}))")
+                        }
+                    }
                     _ => format!("(({l}) + ({r}))"),
                 }
             }
@@ -510,6 +524,17 @@ impl<'a> MirCodegen<'a> {
             Rvalue::ListLen(base) => format!("((int64_t)({})->len)", emit_op(base)),
             Rvalue::StringLen(base) => format!("((int64_t)({})->len)", emit_op(base)),
             Rvalue::StringLines(base) => format!("ind_str_lines({})", emit_op(base)),
+            Rvalue::StringTrim(base) => format!("ind_str_trim({})", emit_op(base)),
+            Rvalue::StringSplit { base, sep } => {
+                format!("ind_str_split({}, {})", emit_op(base), emit_op(sep))
+            }
+            Rvalue::StringStartsWith { base, prefix } => {
+                format!(
+                    "ind_str_starts_with({}, {})",
+                    emit_op(base),
+                    emit_op(prefix)
+                )
+            }
             Rvalue::StringContains { base, sub } => {
                 format!("ind_str_contains({}, {})", emit_op(base), emit_op(sub))
             }
@@ -633,6 +658,55 @@ static IndStr ind_json_get(IndStr json, IndStr key, IndStr* out_err) {
         return NULL;
     }
     return ind_str_slice(start, (size_t)(p - start));
+}
+
+static IndStr ind_str_trim(IndStr s) {
+    size_t start = 0;
+    while (start < s->len && (s->data[start] == ' ' || s->data[start] == '\t' || s->data[start] == '\n' || s->data[start] == '\r')) {
+        start++;
+    }
+    size_t end = s->len;
+    while (end > start && (s->data[end - 1] == ' ' || s->data[end - 1] == '\t' || s->data[end - 1] == '\n' || s->data[end - 1] == '\r')) {
+        end--;
+    }
+    return ind_str_slice(s->data + start, end - start);
+}
+
+static bool ind_str_starts_with(IndStr s, IndStr prefix) {
+    if (prefix->len > s->len) return false;
+    return memcmp(s->data, prefix->data, prefix->len) == 0;
+}
+
+static IndList ind_str_split(IndStr s, IndStr sep) {
+    IndList l = ind_list_new(sizeof(IndStr));
+    if (sep->len == 0) {
+        IndStr empty = ind_str_lit("");
+        ind_list_push(l, &empty);
+        for (size_t i = 0; i < s->len; i++) {
+            IndStr ch = ind_str_slice(s->data + i, 1);
+            ind_list_push(l, &ch);
+        }
+        if (s->len > 0) {
+            IndStr empty2 = ind_str_lit("");
+            ind_list_push(l, &empty2);
+        }
+        return l;
+    }
+    size_t start = 0;
+    size_t i = 0;
+    while (i + sep->len <= s->len) {
+        if (memcmp(s->data + i, sep->data, sep->len) == 0) {
+            IndStr part = ind_str_slice(s->data + start, i - start);
+            ind_list_push(l, &part);
+            i += sep->len;
+            start = i;
+        } else {
+            i++;
+        }
+    }
+    IndStr tail = ind_str_slice(s->data + start, s->len - start);
+    ind_list_push(l, &tail);
+    return l;
 }
 
 "#;

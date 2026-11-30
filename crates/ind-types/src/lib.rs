@@ -1100,6 +1100,31 @@ impl Checker {
                 match (bty, name.as_str()) {
                     (Type::List(_), "len") | (Type::String, "len") => Type::Int,
                     (Type::String, "lines") => Type::List(Box::new(Type::String)),
+                    (Type::String, "trim") => Type::String,
+                    (Type::String, "split") => {
+                        if let Some(arg_ty) = arg_tys.first() {
+                            if !types_compatible(&Type::String, arg_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `String`, found `{arg_ty}`"),
+                                    args[0].span(),
+                                ));
+                            }
+                        }
+                        Type::List(Box::new(Type::String))
+                    }
+                    (Type::String, "starts_with") => {
+                        if let Some(arg_ty) = arg_tys.first() {
+                            if !types_compatible(&Type::String, arg_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `String`, found `{arg_ty}`"),
+                                    args[0].span(),
+                                ));
+                            }
+                        }
+                        Type::Bool
+                    }
                     (Type::String, "contains") => {
                         if let Some(arg_ty) = arg_tys.first() {
                             if !types_compatible(&Type::String, arg_ty) {
