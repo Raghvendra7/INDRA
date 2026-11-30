@@ -343,6 +343,44 @@ impl<'a> MirInterp<'a> {
                 };
                 std::process::exit(*code as i32);
             }
+            "now_ms" => {
+                let ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                Ok(Value::Int(ms))
+            }
+            "sleep_ms" => {
+                let Some(Value::Int(ms)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("`sleep_ms` expects Int"));
+                };
+                if *ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(*ms as u64));
+                }
+                Ok(Value::Unit)
+            }
+            "abs" => {
+                let Some(Value::Int(x)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("`abs` expects Int"));
+                };
+                Ok(Value::Int(x.saturating_abs()))
+            }
+            "min" => {
+                let (Some(Value::Int(a)), Some(Value::Int(b))) =
+                    (arg_vals.first(), arg_vals.get(1))
+                else {
+                    return Err(RuntimeError::err("`min` expects (Int, Int)"));
+                };
+                Ok(Value::Int((*a).min(*b)))
+            }
+            "max" => {
+                let (Some(Value::Int(a)), Some(Value::Int(b))) =
+                    (arg_vals.first(), arg_vals.get(1))
+                else {
+                    return Err(RuntimeError::err("`max` expects (Int, Int)"));
+                };
+                Ok(Value::Int((*a).max(*b)))
+            }
             _ => {
                 let func = self
                     .functions
@@ -609,6 +647,30 @@ impl<'a> MirInterp<'a> {
                     return Err(RuntimeError::err("to_lower on non-String"));
                 };
                 Ok(Value::String(s.to_lowercase()))
+            }
+            Rvalue::StringChars(base) => {
+                let Value::String(s) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("chars on non-String"));
+                };
+                let chars: Vec<Value> = s.chars().map(|c| Value::String(c.to_string())).collect();
+                Ok(Value::List(Arc::new(Mutex::new(chars))))
+            }
+            Rvalue::StringSubstring { base, start, end } => {
+                let Value::String(s) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("substring on non-String"));
+                };
+                let Value::Int(st) = self.eval_op(start, locals)? else {
+                    return Err(RuntimeError::err("substring start must be Int"));
+                };
+                let Value::Int(en) = self.eval_op(end, locals)? else {
+                    return Err(RuntimeError::err("substring end must be Int"));
+                };
+                let bytes = s.as_bytes();
+                let lo = (st.max(0) as usize).min(bytes.len());
+                let hi = (en.max(0) as usize).min(bytes.len()).max(lo);
+                Ok(Value::String(
+                    String::from_utf8_lossy(&bytes[lo..hi]).to_string(),
+                ))
             }
             Rvalue::ListJoin { base, sep } => {
                 let Value::List(items) = self.eval_op(base, locals)? else {

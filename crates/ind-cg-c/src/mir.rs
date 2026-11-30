@@ -641,6 +641,47 @@ impl<'a> MirCodegen<'a> {
                     let c = emit_op(&args[0]);
                     let _ = writeln!(out, "    exit((int)({c}));");
                 }
+                "now_ms" => {
+                    if let Some(d) = dst {
+                        let _ = writeln!(out, "    {} = ind_now_ms();", local_name(*d));
+                    }
+                }
+                "sleep_ms" => {
+                    let ms = emit_op(&args[0]);
+                    let _ = writeln!(out, "    ind_sleep_ms({ms});");
+                }
+                "abs" => {
+                    if let Some(d) = dst {
+                        let x = emit_op(&args[0]);
+                        let _ = writeln!(
+                            out,
+                            "    {{ int64_t _ax = {x}; {} = _ax < 0 ? -_ax : _ax; }}",
+                            local_name(*d)
+                        );
+                    }
+                }
+                "min" => {
+                    if let Some(d) = dst {
+                        let a = emit_op(&args[0]);
+                        let b = emit_op(&args[1]);
+                        let _ = writeln!(
+                            out,
+                            "    {{ int64_t _ma = {a}, _mb = {b}; {} = _ma < _mb ? _ma : _mb; }}",
+                            local_name(*d)
+                        );
+                    }
+                }
+                "max" => {
+                    if let Some(d) = dst {
+                        let a = emit_op(&args[0]);
+                        let b = emit_op(&args[1]);
+                        let _ = writeln!(
+                            out,
+                            "    {{ int64_t _ma = {a}, _mb = {b}; {} = _ma > _mb ? _ma : _mb; }}",
+                            local_name(*d)
+                        );
+                    }
+                }
                 _ => {
                     let arg_strs: Vec<String> = args.iter().map(emit_op).collect();
                     let call = format!("{}({})", c_fn_name(callee), arg_strs.join(", "));
@@ -924,6 +965,13 @@ impl<'a> MirCodegen<'a> {
             }
             Rvalue::StringToUpper(base) => format!("ind_str_upper({})", emit_op(base)),
             Rvalue::StringToLower(base) => format!("ind_str_lower({})", emit_op(base)),
+            Rvalue::StringChars(base) => format!("ind_str_chars({})", emit_op(base)),
+            Rvalue::StringSubstring { base, start, end } => format!(
+                "ind_str_substring({}, {}, {})",
+                emit_op(base),
+                emit_op(start),
+                emit_op(end)
+            ),
             Rvalue::ListJoin { base, sep } => {
                 format!("ind_list_join({}, {})", emit_op(base), emit_op(sep))
             }
@@ -991,6 +1039,8 @@ const RC_RUNTIME: &str = r#"
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
 
 static IndStr ind_str_upper(IndStr s) {
     char* buf = (char*)malloc(s->len + 1);
@@ -1036,6 +1086,38 @@ static IndStr ind_list_join(IndList l, IndStr sep) {
     IndStr res = ind_str_slice(buf, pos);
     free(buf);
     return res;
+}
+
+static int64_t ind_now_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (int64_t)tv.tv_sec * 1000LL + (int64_t)(tv.tv_usec / 1000);
+}
+
+static void ind_sleep_ms(int64_t ms) {
+    if (ms <= 0) return;
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000);
+    ts.tv_nsec = (long)((ms % 1000) * 1000000LL);
+    nanosleep(&ts, NULL);
+}
+
+static IndList ind_str_chars(IndStr s) {
+    IndList l = ind_list_new(sizeof(IndStr));
+    for (size_t i = 0; i < s->len; i++) {
+        IndStr ch = ind_str_slice(s->data + i, 1);
+        ind_list_push(l, &ch);
+    }
+    return l;
+}
+
+static IndStr ind_str_substring(IndStr s, int64_t start, int64_t end) {
+    size_t lo = start < 0 ? 0 : (size_t)start;
+    if (lo > s->len) lo = s->len;
+    size_t hi = end < 0 ? 0 : (size_t)end;
+    if (hi > s->len) hi = s->len;
+    if (hi < lo) hi = lo;
+    return ind_str_slice(s->data + lo, hi - lo);
 }
 
 static bool ind_file_exists(IndStr p) {

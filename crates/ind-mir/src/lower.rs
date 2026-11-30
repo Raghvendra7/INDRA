@@ -1700,6 +1700,56 @@ impl<'a> FnLowerer<'a> {
                     });
                     Ok((Operand::Unit, Type::Unit))
                 }
+                "now_ms" => {
+                    let id = self.alloc_local(None, Type::Int);
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "now_ms".to_string(),
+                        args: Vec::new(),
+                    });
+                    Ok((Operand::Copy(id), Type::Int))
+                }
+                "sleep_ms" => {
+                    let (ms_op, _) = self.lower_expr(&args[0], Some(&Type::Int))?;
+                    self.push_stmt(MirStmt::Call {
+                        dst: None,
+                        callee: "sleep_ms".to_string(),
+                        args: vec![ms_op],
+                    });
+                    Ok((Operand::Unit, Type::Unit))
+                }
+                "abs" => {
+                    let (x_op, _) = self.lower_expr(&args[0], Some(&Type::Int))?;
+                    let id = self.alloc_local(None, Type::Int);
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "abs".to_string(),
+                        args: vec![x_op],
+                    });
+                    Ok((Operand::Copy(id), Type::Int))
+                }
+                "min" => {
+                    let (a_op, _) = self.lower_expr(&args[0], Some(&Type::Int))?;
+                    let (b_op, _) = self.lower_expr(&args[1], Some(&Type::Int))?;
+                    let id = self.alloc_local(None, Type::Int);
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "min".to_string(),
+                        args: vec![a_op, b_op],
+                    });
+                    Ok((Operand::Copy(id), Type::Int))
+                }
+                "max" => {
+                    let (a_op, _) = self.lower_expr(&args[0], Some(&Type::Int))?;
+                    let (b_op, _) = self.lower_expr(&args[1], Some(&Type::Int))?;
+                    let id = self.alloc_local(None, Type::Int);
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "max".to_string(),
+                        args: vec![a_op, b_op],
+                    });
+                    Ok((Operand::Copy(id), Type::Int))
+                }
                 "map_new" => {
                     let (key_ty, val_ty) = match expected {
                         Some(Type::Map(k, v)) => ((**k).clone(), (**v).clone()),
@@ -2384,6 +2434,24 @@ impl<'a> FnLowerer<'a> {
                     (Type::String, "to_lower") => {
                         let id =
                             self.assign_to_new_local(Rvalue::StringToLower(b_op), Type::String);
+                        Ok((Operand::Copy(id), Type::String))
+                    }
+                    (Type::String, "chars") => {
+                        let ty = Type::List(Box::new(Type::String));
+                        let id = self.assign_to_new_local(Rvalue::StringChars(b_op), ty.clone());
+                        Ok((Operand::Copy(id), ty))
+                    }
+                    (Type::String, "substring") => {
+                        let (s_op, _) = self.lower_expr(&args[0], Some(&Type::Int))?;
+                        let (e_op, _) = self.lower_expr(&args[1], Some(&Type::Int))?;
+                        let id = self.assign_to_new_local(
+                            Rvalue::StringSubstring {
+                                base: b_op,
+                                start: s_op,
+                                end: e_op,
+                            },
+                            Type::String,
+                        );
                         Ok((Operand::Copy(id), Type::String))
                     }
                     (Type::List(_), "join") => {

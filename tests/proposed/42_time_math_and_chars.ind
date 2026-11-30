@@ -1,0 +1,17 @@
+fn main() {
+    print(abs(-42))
+    print(min(12, 7))
+    print(max(12, 7))
+
+    let s = "IND-RA"
+    print(s.substring(0, 3))
+    print(s.substring(4, 6))
+    let cs = s.chars()
+    print(cs.len())
+    print(cs.join("."))
+
+    let t0 = now_ms()
+    sleep_ms(5)
+    let t1 = now_ms()
+    print(t1 >= t0)
+}

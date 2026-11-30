@@ -121,6 +121,12 @@ pub enum Rvalue {
     },
     StringToUpper(Operand),
     StringToLower(Operand),
+    StringChars(Operand),
+    StringSubstring {
+        base: Operand,
+        start: Operand,
+        end: Operand,
+    },
     ListJoin {
         base: Operand,
         sep: Operand,

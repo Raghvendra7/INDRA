@@ -1100,6 +1100,43 @@ impl Checker {
                     }
                     Type::Unit
                 }
+                "now_ms" => Type::Int,
+                "sleep_ms" => {
+                    if let Some(arg_ty) = arg_tys.first() {
+                        if !types_compatible(&Type::Int, arg_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `Int`, found `{arg_ty}`"),
+                                args[0].span(),
+                            ));
+                        }
+                    }
+                    Type::Unit
+                }
+                "abs" => {
+                    if let Some(arg_ty) = arg_tys.first() {
+                        if !types_compatible(&Type::Int, arg_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `Int`, found `{arg_ty}`"),
+                                args[0].span(),
+                            ));
+                        }
+                    }
+                    Type::Int
+                }
+                "min" | "max" => {
+                    for (i, arg_ty) in arg_tys.iter().take(2).enumerate() {
+                        if !types_compatible(&Type::Int, arg_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `Int`, found `{arg_ty}`"),
+                                args[i].span(),
+                            ));
+                        }
+                    }
+                    Type::Int
+                }
                 "map_new" => Type::Map(Box::new(Type::Unknown), Box::new(Type::Unknown)),
                 "set_new" => Type::Set(Box::new(Type::Unknown)),
                 "channel_new" => Type::Channel(Box::new(Type::Unknown)),
@@ -1330,6 +1367,19 @@ impl Checker {
                         Type::String
                     }
                     (Type::String, "to_upper") | (Type::String, "to_lower") => Type::String,
+                    (Type::String, "chars") => Type::List(Box::new(Type::String)),
+                    (Type::String, "substring") => {
+                        for (i, arg_ty) in arg_tys.iter().take(2).enumerate() {
+                            if !types_compatible(&Type::Int, arg_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `Int`, found `{arg_ty}`"),
+                                    args[i].span(),
+                                ));
+                            }
+                        }
+                        Type::String
+                    }
                     (Type::Map(k, v), "set") => {
                         if let Some(k_ty) = arg_tys.first() {
                             if !types_compatible(&k, k_ty) {
