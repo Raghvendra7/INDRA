@@ -82,19 +82,25 @@ fn main() {
         }
         "fmt" => {
             let mut check_only = false;
-            let mut path: Option<&str> = None;
+            let mut path: Option<String> = None;
             for arg in &args[1..] {
                 if arg == "--check" {
                     check_only = true;
                 } else {
-                    path = Some(arg);
+                    path = Some(arg.clone());
                 }
             }
-            let Some(path) = path else {
-                eprintln!("usage: indra fmt [--check] <file.ind>");
+            let target = if let Some(p) = path {
+                p
+            } else if std::path::Path::new("indra.toml").is_file()
+                && std::path::Path::new("src").is_dir()
+            {
+                "src".to_string()
+            } else {
+                eprintln!("usage: indra fmt [--check] <file.ind|dir>");
                 process::exit(2);
             };
-            cmd_fmt(path, check_only);
+            cmd_fmt(&target, check_only);
         }
         "doc" => {
             if let Some(path) = args.get(1) {
@@ -261,6 +267,33 @@ fn cmd_build(path: &str, exe: &str) {
 }
 
 fn cmd_fmt(path: &str, check_only: bool) {
+    let p = std::path::Path::new(path);
+    if p.is_dir() {
+        let mut files = Vec::new();
+        collect_ind_files(p, &mut files);
+        for f in files {
+            fmt_single_file(&f.to_string_lossy(), check_only);
+        }
+    } else {
+        fmt_single_file(path, check_only);
+    }
+}
+
+fn collect_ind_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_ind_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("ind") {
+            out.push(path);
+        }
+    }
+}
+
+fn fmt_single_file(path: &str, check_only: bool) {
     let src = read_source(path);
     let program = parse_source(path, &src);
     let formatted = ind_syntax::format_program(&program);
@@ -704,6 +737,22 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&native_out.stdout).trim(), "22");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fmt_formats_directory_recursively() {
+        let dir = std::env::temp_dir().join(format!("indra_fmt_dir_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).expect("mkdir");
+        let f1 = dir.join("a.ind");
+        let f2 = dir.join("sub/b.ind");
+        fs::write(&f1, "fn main(){\nprint(1)\n}\n").expect("write a");
+        fs::write(&f2, "fn foo():Int{\n42\n}\n").expect("write b");
+
+        super::cmd_fmt(&dir.to_string_lossy(), false);
+        super::cmd_fmt(&dir.to_string_lossy(), true);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
