@@ -204,6 +204,23 @@ impl<'a> MirInterp<'a> {
                     },
                 })
             }
+            "parse_int" => {
+                let Some(Value::String(s)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("`parse_int` expects String"));
+                };
+                Ok(match s.parse::<i64>() {
+                    Ok(n) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Ok".to_string(),
+                        payload: vec![Value::Int(n)],
+                    },
+                    Err(e) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String(e.to_string())],
+                    },
+                })
+            }
             _ => {
                 let func = self
                     .functions
@@ -372,6 +389,27 @@ impl<'a> MirInterp<'a> {
                     return Err(RuntimeError::err("starts_with arg must be String"));
                 };
                 Ok(Value::Bool(s.starts_with(pref.as_str())))
+            }
+            Rvalue::StringEndsWith { base, suffix } => {
+                let Value::String(s) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("ends_with on non-String"));
+                };
+                let Value::String(suf) = self.eval_op(suffix, locals)? else {
+                    return Err(RuntimeError::err("ends_with arg must be String"));
+                };
+                Ok(Value::Bool(s.ends_with(suf.as_str())))
+            }
+            Rvalue::StringReplace { base, from, to } => {
+                let Value::String(s) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("replace on non-String"));
+                };
+                let Value::String(from_s) = self.eval_op(from, locals)? else {
+                    return Err(RuntimeError::err("replace arg 1 must be String"));
+                };
+                let Value::String(to_s) = self.eval_op(to, locals)? else {
+                    return Err(RuntimeError::err("replace arg 2 must be String"));
+                };
+                Ok(Value::String(s.replace(from_s.as_str(), to_s.as_str())))
             }
             Rvalue::StringContains { base, sub } => {
                 let Value::String(s) = self.eval_op(base, locals)? else {

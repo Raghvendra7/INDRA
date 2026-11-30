@@ -88,6 +88,15 @@ pub enum Rvalue {
         base: Operand,
         prefix: Operand,
     },
+    StringEndsWith {
+        base: Operand,
+        suffix: Operand,
+    },
+    StringReplace {
+        base: Operand,
+        from: Operand,
+        to: Operand,
+    },
     StringContains {
         base: Operand,
         sub: Operand,

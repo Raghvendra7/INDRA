@@ -1398,6 +1398,17 @@ impl<'a> FnLowerer<'a> {
                     });
                     Ok((Operand::Copy(id), ty))
                 }
+                "parse_int" => {
+                    let (op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                    let ty = Type::Result(Box::new(Type::Int), Box::new(Type::String));
+                    let id = self.alloc_local(None, ty.clone());
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "parse_int".to_string(),
+                        args: vec![op],
+                    });
+                    Ok((Operand::Copy(id), ty))
+                }
                 _ => {
                     if let Some((fdef, raw_params, raw_ret)) =
                         self.prog.generic_fns.get(name).cloned()
@@ -1607,6 +1618,30 @@ impl<'a> FnLowerer<'a> {
                             Type::Bool,
                         );
                         Ok((Operand::Copy(id), Type::Bool))
+                    }
+                    (Type::String, "ends_with") => {
+                        let (suffix_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                        let id = self.assign_to_new_local(
+                            Rvalue::StringEndsWith {
+                                base: b_op,
+                                suffix: suffix_op,
+                            },
+                            Type::Bool,
+                        );
+                        Ok((Operand::Copy(id), Type::Bool))
+                    }
+                    (Type::String, "replace") => {
+                        let (from_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                        let (to_op, _) = self.lower_expr(&args[1], Some(&Type::String))?;
+                        let id = self.assign_to_new_local(
+                            Rvalue::StringReplace {
+                                base: b_op,
+                                from: from_op,
+                                to: to_op,
+                            },
+                            Type::String,
+                        );
+                        Ok((Operand::Copy(id), Type::String))
                     }
                     (Type::String, "contains") => {
                         let (sub_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;

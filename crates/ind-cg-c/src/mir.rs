@@ -316,6 +316,13 @@ impl<'a> MirCodegen<'a> {
                         let _ = writeln!(out, "    {{ IndStr _err = NULL; IndStr _ok = ind_json_get({j}, {k}, &_err); if (_ok) {{ {lname}.tag = 0; {lname}.ok = _ok; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
                     }
                 }
+                "parse_int" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let s = emit_op(&args[0]);
+                        let _ = writeln!(out, "    {{ int64_t _ok = 0; IndStr _err = NULL; if (ind_parse_int({s}, &_ok, &_err)) {{ {lname}.tag = 0; {lname}.ok = _ok; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
+                    }
+                }
                 _ => {
                     let arg_strs: Vec<String> = args.iter().map(emit_op).collect();
                     let call = format!("{}({})", c_fn_name(callee), arg_strs.join(", "));
@@ -535,6 +542,17 @@ impl<'a> MirCodegen<'a> {
                     emit_op(prefix)
                 )
             }
+            Rvalue::StringEndsWith { base, suffix } => {
+                format!("ind_str_ends_with({}, {})", emit_op(base), emit_op(suffix))
+            }
+            Rvalue::StringReplace { base, from, to } => {
+                format!(
+                    "ind_str_replace({}, {}, {})",
+                    emit_op(base),
+                    emit_op(from),
+                    emit_op(to)
+                )
+            }
             Rvalue::StringContains { base, sub } => {
                 format!("ind_str_contains({}, {})", emit_op(base), emit_op(sub))
             }
@@ -707,6 +725,87 @@ static IndList ind_str_split(IndStr s, IndStr sep) {
     IndStr tail = ind_str_slice(s->data + start, s->len - start);
     ind_list_push(l, &tail);
     return l;
+}
+
+static bool ind_str_ends_with(IndStr s, IndStr suffix) {
+    if (suffix->len > s->len) return false;
+    return memcmp(s->data + (s->len - suffix->len), suffix->data, suffix->len) == 0;
+}
+
+static IndStr ind_str_replace(IndStr s, IndStr from, IndStr to) {
+    if (from->len == 0) {
+        return ind_str_slice(s->data, s->len);
+    }
+    size_t count = 0;
+    size_t i = 0;
+    while (i + from->len <= s->len) {
+        if (memcmp(s->data + i, from->data, from->len) == 0) {
+            count++;
+            i += from->len;
+        } else {
+            i++;
+        }
+    }
+    if (count == 0) {
+        return ind_str_slice(s->data, s->len);
+    }
+    size_t new_len = s->len - count * from->len + count * to->len;
+    IndStr obj = (IndStr)malloc(sizeof(IndStrObj) + new_len + 1);
+    if (!obj) ind_panic("out of memory");
+    obj->rc = 1;
+    obj->len = new_len;
+    size_t dst = 0;
+    size_t src = 0;
+    while (src + from->len <= s->len) {
+        if (memcmp(s->data + src, from->data, from->len) == 0) {
+            memcpy(obj->data + dst, to->data, to->len);
+            dst += to->len;
+            src += from->len;
+        } else {
+            obj->data[dst++] = s->data[src++];
+        }
+    }
+    while (src < s->len) {
+        obj->data[dst++] = s->data[src++];
+    }
+    obj->data[new_len] = '\0';
+    return obj;
+}
+
+static bool ind_parse_int(IndStr s, int64_t* out_val, IndStr* out_err) {
+    if (s->len == 0) {
+        *out_err = ind_str_lit("cannot parse integer from empty string");
+        return false;
+    }
+    size_t i = 0;
+    bool neg = false;
+    if (s->data[i] == '-') {
+        neg = true;
+        i++;
+    } else if (s->data[i] == '+') {
+        i++;
+    }
+    if (i == s->len) {
+        *out_err = ind_str_lit("invalid digit found in string");
+        return false;
+    }
+    uint64_t acc = 0;
+    uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
+    for (; i < s->len; i++) {
+        char c = s->data[i];
+        if (c < '0' || c > '9') {
+            *out_err = ind_str_lit("invalid digit found in string");
+            return false;
+        }
+        uint64_t d = (uint64_t)(c - '0');
+        if (acc > (limit - d) / 10ULL) {
+            *out_err = ind_str_lit("number too large to fit in target type");
+            return false;
+        }
+        acc = acc * 10ULL + d;
+    }
+    *out_val = neg ? (acc == (uint64_t)INT64_MAX + 1ULL ? INT64_MIN : -(int64_t)acc) : (int64_t)acc;
+    return true;
 }
 
 "#;

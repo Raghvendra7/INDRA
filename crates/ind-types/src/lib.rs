@@ -1003,6 +1003,18 @@ impl Checker {
                     }
                     Type::Result(Box::new(Type::String), Box::new(Type::String))
                 }
+                "parse_int" => {
+                    if let Some(arg_ty) = arg_tys.first() {
+                        if !types_compatible(&Type::String, arg_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `String`, found `{arg_ty}`"),
+                                args[0].span(),
+                            ));
+                        }
+                    }
+                    Type::Result(Box::new(Type::Int), Box::new(Type::String))
+                }
                 "Some" => {
                     let inner = arg_tys.into_iter().next().unwrap_or(Type::Unknown);
                     Type::Option(Box::new(inner))
@@ -1124,6 +1136,30 @@ impl Checker {
                             }
                         }
                         Type::Bool
+                    }
+                    (Type::String, "ends_with") => {
+                        if let Some(arg_ty) = arg_tys.first() {
+                            if !types_compatible(&Type::String, arg_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `String`, found `{arg_ty}`"),
+                                    args[0].span(),
+                                ));
+                            }
+                        }
+                        Type::Bool
+                    }
+                    (Type::String, "replace") => {
+                        for (i, arg_ty) in arg_tys.iter().take(2).enumerate() {
+                            if !types_compatible(&Type::String, arg_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `String`, found `{arg_ty}`"),
+                                    args[i].span(),
+                                ));
+                            }
+                        }
+                        Type::String
                     }
                     (Type::String, "contains") => {
                         if let Some(arg_ty) = arg_tys.first() {

@@ -1,0 +1,33 @@
+fn parse_port(cfg: String): Result<Int, String> {
+    let raw = json_get(cfg, "port")?;
+    parse_int(raw.trim())
+}
+
+fn main() {
+    let file = "config.ind";
+    assert(file.ends_with(".ind"));
+    assert(!file.ends_with(".rs"));
+
+    let updated = "foo bar foo".replace("foo", "baz");
+    assert(updated == "baz bar baz");
+    print(updated);
+
+    let ok_val = parse_port("{{\"port\": \"8080\"}}");
+    match ok_val {
+        Ok(p) => print("port={p}"),
+        Err(e) => print("err={e}"),
+    }
+
+    let neg = parse_int("-42");
+    match neg {
+        Ok(n) => print("neg={n}"),
+        Err(e) => print("err={e}"),
+    }
+
+    let bad = parse_int("abc");
+    match bad {
+        Ok(_) => print("unexpected"),
+        Err(_) => print("bad=err"),
+    }
+}
+
