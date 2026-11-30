@@ -434,6 +434,10 @@ fn format_expr(out: &mut String, expr: &Expr, indent: usize) {
             for arm in arms {
                 push_indent(out, indent + 1);
                 format_pattern(out, &arm.pattern);
+                if let Some(g) = &arm.guard {
+                    out.push_str(" if ");
+                    format_expr(out, g, indent + 1);
+                }
                 out.push_str(" => ");
                 format_expr(out, &arm.body, indent + 1);
                 out.push_str(",\n");

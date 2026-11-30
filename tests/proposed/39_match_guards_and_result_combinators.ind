@@ -1,0 +1,35 @@
+fn classify(n: Int): String {
+    match n {
+        x if x < 0 => "negative",
+        0 => "zero",
+        x if x < 10 => "small",
+        _ => "large",
+    }
+}
+
+fn half_even(n: Int): Result<Int, String> {
+    if n % 2 == 0 { Ok(n / 2) } else { Err("odd") }
+}
+
+fn non_zero(n: Int): Option<Int> {
+    if n == 0 { None } else { Some(n) }
+}
+
+fn main() {
+    print(classify(-5))
+    print(classify(0))
+    print(classify(7))
+    print(classify(42))
+
+    let r1 = half_even(20).map(|x: Int| x + 2).and_then(half_even)
+    let r2 = half_even(14).and_then(half_even)
+    let r3 = half_even(9).map(|x: Int| x * 2)
+    print(r1.unwrap_or(-1))
+    print(r2.unwrap_or(-1))
+    print(r3.is_err())
+
+    let o1 = non_zero(10).and_then(|x: Int| non_zero(x - 10))
+    let o2 = non_zero(10).and_then(|x: Int| non_zero(x - 2))
+    print(o1.is_none())
+    print(o2.unwrap_or(0))
+}

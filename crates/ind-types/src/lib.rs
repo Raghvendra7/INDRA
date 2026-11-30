@@ -915,6 +915,16 @@ impl Checker {
                 for arm in arms {
                     self.push_scope();
                     self.bind_pattern(&arm.pattern, &sty);
+                    if let Some(guard) = &arm.guard {
+                        let gty = self.check_expr(guard);
+                        if !types_compatible(&Type::Bool, &gty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `Bool`, found `{gty}`"),
+                                guard.span(),
+                            ));
+                        }
+                    }
                     let aty = self.check_expr(&arm.body);
                     self.pop_scope();
                     if result_ty == Type::Unknown {
@@ -1359,7 +1369,28 @@ impl Checker {
                             Type::Option(Box::new(Type::Unknown))
                         }
                     }
+                    (Type::Option(_), "and_then") => {
+                        if let Some(Type::Fn(_, ret)) = arg_tys.first() {
+                            *ret.clone()
+                        } else {
+                            Type::Option(Box::new(Type::Unknown))
+                        }
+                    }
                     (Type::Result(_, _), "is_ok") | (Type::Result(_, _), "is_err") => Type::Bool,
+                    (Type::Result(_, err), "map") => {
+                        if let Some(Type::Fn(_, ret)) = arg_tys.first() {
+                            Type::Result(ret.clone(), err)
+                        } else {
+                            Type::Result(Box::new(Type::Unknown), err)
+                        }
+                    }
+                    (Type::Result(_, _), "and_then") => {
+                        if let Some(Type::Fn(_, ret)) = arg_tys.first() {
+                            *ret.clone()
+                        } else {
+                            Type::Result(Box::new(Type::Unknown), Box::new(Type::Unknown))
+                        }
+                    }
                     (Type::Result(ok, _), "unwrap_or") => {
                         if let Some(arg_ty) = arg_tys.first() {
                             if !types_compatible(&ok, arg_ty) {

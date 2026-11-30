@@ -2125,6 +2125,156 @@ impl<'a> FnLowerer<'a> {
                         self.switch_to(merge_bb);
                         Ok((Operand::Copy(out_id), out_opt_ty))
                     }
+                    (Type::Option(inner), "and_then") => {
+                        let (fn_op, fn_ty) = self.lower_expr(&args[0], None)?;
+                        let out_opt_ty = match fn_ty {
+                            Type::Fn(_, r) => *r,
+                            _ => Type::Option(Box::new(Type::Unknown)),
+                        };
+                        let tag_id =
+                            self.assign_to_new_local(Rvalue::EnumTag(b_op.clone()), Type::Int);
+                        let is_some = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Eq,
+                                left: Operand::Copy(tag_id),
+                                right: Operand::Int(1),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        let out_id = self.alloc_local(None, out_opt_ty.clone());
+                        let some_bb = self.new_block();
+                        let none_bb = self.new_block();
+                        let merge_bb = self.new_block();
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Copy(is_some),
+                            then_bb: some_bb,
+                            else_bb: none_bb,
+                        });
+                        self.switch_to(some_bb);
+                        let inner_id =
+                            self.assign_to_new_local(Rvalue::OptionVal(b_op), (*inner).clone());
+                        let (mapped_op, _) = self.emit_closure_call(
+                            fn_op,
+                            vec![(Operand::Copy(inner_id), *inner)],
+                            out_opt_ty.clone(),
+                        )?;
+                        self.push_stmt(MirStmt::Assign(out_id, Rvalue::Use(mapped_op)));
+                        self.terminate(Terminator::Goto(merge_bb));
+                        self.switch_to(none_bb);
+                        self.push_stmt(MirStmt::Assign(
+                            out_id,
+                            Rvalue::OptionNone(out_opt_ty.clone()),
+                        ));
+                        self.terminate(Terminator::Goto(merge_bb));
+                        self.switch_to(merge_bb);
+                        Ok((Operand::Copy(out_id), out_opt_ty))
+                    }
+                    (Type::Result(ok, err), "map") => {
+                        let (fn_op, fn_ty) = self.lower_expr(&args[0], None)?;
+                        let ret_ty = match fn_ty {
+                            Type::Fn(_, r) => *r,
+                            _ => Type::Unknown,
+                        };
+                        let out_res_ty = Type::Result(Box::new(ret_ty.clone()), err.clone());
+                        let tag_id =
+                            self.assign_to_new_local(Rvalue::EnumTag(b_op.clone()), Type::Int);
+                        let is_ok = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Eq,
+                                left: Operand::Copy(tag_id),
+                                right: Operand::Int(0),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        let out_id = self.alloc_local(None, out_res_ty.clone());
+                        let ok_bb = self.new_block();
+                        let err_bb = self.new_block();
+                        let merge_bb = self.new_block();
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Copy(is_ok),
+                            then_bb: ok_bb,
+                            else_bb: err_bb,
+                        });
+                        self.switch_to(ok_bb);
+                        let ok_id = self
+                            .assign_to_new_local(Rvalue::ResultOkVal(b_op.clone()), (*ok).clone());
+                        let (mapped_op, _) = self.emit_closure_call(
+                            fn_op,
+                            vec![(Operand::Copy(ok_id), *ok)],
+                            ret_ty,
+                        )?;
+                        self.push_stmt(MirStmt::Assign(
+                            out_id,
+                            Rvalue::ResultOk {
+                                val: mapped_op,
+                                res_ty: out_res_ty.clone(),
+                            },
+                        ));
+                        self.terminate(Terminator::Goto(merge_bb));
+                        self.switch_to(err_bb);
+                        let err_id = self.assign_to_new_local(Rvalue::ResultErrVal(b_op), *err);
+                        self.push_stmt(MirStmt::Assign(
+                            out_id,
+                            Rvalue::ResultErr {
+                                val: Operand::Copy(err_id),
+                                res_ty: out_res_ty.clone(),
+                            },
+                        ));
+                        self.terminate(Terminator::Goto(merge_bb));
+                        self.switch_to(merge_bb);
+                        Ok((Operand::Copy(out_id), out_res_ty))
+                    }
+                    (Type::Result(ok, err), "and_then") => {
+                        let (fn_op, fn_ty) = self.lower_expr(&args[0], None)?;
+                        let out_res_ty = match fn_ty {
+                            Type::Fn(_, r) => *r,
+                            _ => Type::Result(Box::new(Type::Unknown), err.clone()),
+                        };
+                        let tag_id =
+                            self.assign_to_new_local(Rvalue::EnumTag(b_op.clone()), Type::Int);
+                        let is_ok = self.assign_to_new_local(
+                            Rvalue::Binary {
+                                op: BinaryOp::Eq,
+                                left: Operand::Copy(tag_id),
+                                right: Operand::Int(0),
+                                ty: Type::Bool,
+                            },
+                            Type::Bool,
+                        );
+                        let out_id = self.alloc_local(None, out_res_ty.clone());
+                        let ok_bb = self.new_block();
+                        let err_bb = self.new_block();
+                        let merge_bb = self.new_block();
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Copy(is_ok),
+                            then_bb: ok_bb,
+                            else_bb: err_bb,
+                        });
+                        self.switch_to(ok_bb);
+                        let ok_id = self
+                            .assign_to_new_local(Rvalue::ResultOkVal(b_op.clone()), (*ok).clone());
+                        let (mapped_op, _) = self.emit_closure_call(
+                            fn_op,
+                            vec![(Operand::Copy(ok_id), *ok)],
+                            out_res_ty.clone(),
+                        )?;
+                        self.push_stmt(MirStmt::Assign(out_id, Rvalue::Use(mapped_op)));
+                        self.terminate(Terminator::Goto(merge_bb));
+                        self.switch_to(err_bb);
+                        let err_id = self.assign_to_new_local(Rvalue::ResultErrVal(b_op), *err);
+                        self.push_stmt(MirStmt::Assign(
+                            out_id,
+                            Rvalue::ResultErr {
+                                val: Operand::Copy(err_id),
+                                res_ty: out_res_ty.clone(),
+                            },
+                        ));
+                        self.terminate(Terminator::Goto(merge_bb));
+                        self.switch_to(merge_bb);
+                        Ok((Operand::Copy(out_id), out_res_ty))
+                    }
                     (Type::Result(_, _), "is_ok") => {
                         let tag_id = self.assign_to_new_local(Rvalue::EnumTag(b_op), Type::Int);
                         let res_id = self.assign_to_new_local(
@@ -2749,6 +2899,16 @@ impl<'a> FnLowerer<'a> {
             self.switch_to(arm_bb);
             self.push_scope();
             self.lower_pattern_bindings(&s_op, &s_ty, &arm.pattern);
+            if let Some(guard) = &arm.guard {
+                let (g_op, _) = self.lower_expr(guard, Some(&Type::Bool))?;
+                let pass_bb = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond: g_op,
+                    then_bb: pass_bb,
+                    else_bb: next_bb,
+                });
+                self.switch_to(pass_bb);
+            }
             let hint = if res_ty == Type::Unknown {
                 None
             } else {
@@ -3135,6 +3295,9 @@ fn collect_free_vars_expr(
             for arm in arms {
                 let mut inner_bound = bound.clone();
                 collect_pat_bindings(&arm.pattern, &mut inner_bound);
+                if let Some(g) = &arm.guard {
+                    collect_free_vars_expr(g, &mut inner_bound, seen, out);
+                }
                 collect_free_vars_expr(&arm.body, &mut inner_bound, seen, out);
             }
         }

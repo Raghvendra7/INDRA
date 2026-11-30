@@ -1000,6 +1000,12 @@ impl Parser {
         self.skip_newlines();
         while *self.peek_kind() != TokenKind::RBrace {
             let pattern = self.parse_pattern()?;
+            let guard = if *self.peek_kind() == TokenKind::If {
+                self.advance();
+                Some(self.parse_expr(true)?)
+            } else {
+                None
+            };
             self.expect(TokenKind::FatArrow, "`=>`")?;
             self.skip_newlines();
             let body = self.parse_expr(true)?;
@@ -1007,6 +1013,7 @@ impl Parser {
             let is_block = matches!(body, Expr::Block(_));
             arms.push(MatchArm {
                 pattern,
+                guard,
                 body,
                 span: arm_span,
             });
