@@ -210,6 +210,7 @@ fn cmd_build(path: &str, exe: &str) {
         .arg("-std=c11")
         .arg("-O1")
         .arg(&c_path)
+        .arg("-lpthread")
         .arg("-o")
         .arg(exe)
         .output();

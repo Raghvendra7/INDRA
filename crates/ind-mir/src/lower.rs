@@ -149,6 +149,10 @@ impl ProgramLowerer {
                     Box::new(self.resolve_type(&args[0])),
                     Box::new(self.resolve_type(&args[1])),
                 ),
+                "Task" if args.len() == 1 => Type::Task(Box::new(self.resolve_type(&args[0]))),
+                "Channel" if args.len() == 1 => {
+                    Type::Channel(Box::new(self.resolve_type(&args[0])))
+                }
                 "Option" if args.len() == 1 => Type::Option(Box::new(self.resolve_type(&args[0]))),
                 "Result" if args.len() == 2 => Type::Result(
                     Box::new(self.resolve_type(&args[0])),
@@ -511,6 +515,27 @@ impl<'a> FnLowerer<'a> {
             .collect();
         for id in all {
             self.push_stmt(MirStmt::Release(id));
+        }
+    }
+
+    fn update_channel_elem_ty(&mut self, ch_id: LocalId, elem_ty: Type) {
+        let new_ty = Type::Channel(Box::new(elem_ty.clone()));
+        self.locals[ch_id.0].ty = new_ty.clone();
+        for scope in &mut self.scopes {
+            for (id, ty) in scope.values_mut() {
+                if *id == ch_id {
+                    *ty = new_ty.clone();
+                }
+            }
+        }
+        for bb in &mut self.blocks {
+            for stmt in &mut bb.stmts {
+                if let MirStmt::Assign(id, Rvalue::ChannelNew(et)) = stmt {
+                    if *id == ch_id && *et == Type::Unknown {
+                        *et = elem_ty.clone();
+                    }
+                }
+            }
         }
     }
 
@@ -1020,6 +1045,15 @@ impl<'a> FnLowerer<'a> {
                         let ty = Type::Map(Box::new(key_ty.clone()), Box::new(val_ty.clone()));
                         let id =
                             self.assign_to_new_local(Rvalue::MapNew { key_ty, val_ty }, ty.clone());
+                        return Ok((Operand::Copy(id), ty));
+                    }
+                    if enum_name == "Channel" && name == "new" {
+                        let elem_ty = match expected {
+                            Some(Type::Channel(inner)) => (**inner).clone(),
+                            _ => Type::Unknown,
+                        };
+                        let ty = Type::Channel(Box::new(elem_ty.clone()));
+                        let id = self.assign_to_new_local(Rvalue::ChannelNew(elem_ty), ty.clone());
                         return Ok((Operand::Copy(id), ty));
                     }
                     if self.prog.generic_enums.contains_key(enum_name) {
@@ -1585,6 +1619,31 @@ impl<'a> FnLowerer<'a> {
                         self.assign_to_new_local(Rvalue::MapNew { key_ty, val_ty }, ty.clone());
                     Ok((Operand::Copy(id), ty))
                 }
+                "channel_new" => {
+                    let elem_ty = match expected {
+                        Some(Type::Channel(inner)) => (**inner).clone(),
+                        _ => Type::Unknown,
+                    };
+                    let ty = Type::Channel(Box::new(elem_ty.clone()));
+                    let id = self.assign_to_new_local(Rvalue::ChannelNew(elem_ty), ty.clone());
+                    Ok((Operand::Copy(id), ty))
+                }
+                "spawn" => {
+                    let (fn_op, fn_ty) = self.lower_expr(&args[0], None)?;
+                    let ret_ty = match fn_ty {
+                        Type::Fn(_, r) => *r,
+                        _ => Type::Unit,
+                    };
+                    let task_ty = Type::Task(Box::new(ret_ty.clone()));
+                    let id = self.assign_to_new_local(
+                        Rvalue::Spawn {
+                            func: fn_op,
+                            ret_ty,
+                        },
+                        task_ty.clone(),
+                    );
+                    Ok((Operand::Copy(id), task_ty))
+                }
                 _ => {
                     if let Some((callee_id, Type::Fn(param_tys, ret_ty))) = self.lookup_var(name) {
                         let mut typed_args = Vec::with_capacity(args.len());
@@ -1719,6 +1778,15 @@ impl<'a> FnLowerer<'a> {
                             self.assign_to_new_local(Rvalue::MapNew { key_ty, val_ty }, ty.clone());
                         return Ok((Operand::Copy(id), ty));
                     }
+                    if enum_name == "Channel" && name == "new" {
+                        let elem_ty = match expected {
+                            Some(Type::Channel(inner)) => (**inner).clone(),
+                            _ => Type::Unknown,
+                        };
+                        let ty = Type::Channel(Box::new(elem_ty.clone()));
+                        let id = self.assign_to_new_local(Rvalue::ChannelNew(elem_ty), ty.clone());
+                        return Ok((Operand::Copy(id), ty));
+                    }
                     if self.prog.generic_enums.contains_key(enum_name) {
                         let mangled = match expected {
                             Some(Type::Enum(m)) => m.clone(),
@@ -1777,6 +1845,60 @@ impl<'a> FnLowerer<'a> {
                 }
                 let (b_op, b_ty) = self.lower_expr(base, None)?;
                 match (b_ty, name.as_str()) {
+                    (Type::Task(inner), "join") => {
+                        let ret_ty = *inner;
+                        let id = self.assign_to_new_local(
+                            Rvalue::TaskJoin {
+                                task: b_op,
+                                ret_ty: ret_ty.clone(),
+                            },
+                            ret_ty.clone(),
+                        );
+                        Ok((Operand::Copy(id), ret_ty))
+                    }
+                    (Type::Channel(inner), "send") => {
+                        let hint = if *inner == Type::Unknown {
+                            None
+                        } else {
+                            Some((*inner).clone())
+                        };
+                        let (val_op, val_ty) = self.lower_expr(&args[0], hint.as_ref())?;
+                        let elem_ty = if *inner == Type::Unknown {
+                            if let Operand::Copy(ch_id) = &b_op {
+                                self.update_channel_elem_ty(*ch_id, val_ty.clone());
+                            }
+                            val_ty
+                        } else {
+                            *inner
+                        };
+                        self.push_stmt(MirStmt::ChannelSend {
+                            ch: b_op,
+                            val: val_op,
+                            elem_ty,
+                        });
+                        Ok((Operand::Unit, Type::Unit))
+                    }
+                    (Type::Channel(inner), "recv") => {
+                        let is_unk = *inner == Type::Unknown;
+                        let elem_ty = if is_unk {
+                            expected.cloned().unwrap_or(Type::Int)
+                        } else {
+                            *inner
+                        };
+                        if is_unk {
+                            if let Operand::Copy(ch_id) = &b_op {
+                                self.update_channel_elem_ty(*ch_id, elem_ty.clone());
+                            }
+                        }
+                        let id = self.assign_to_new_local(
+                            Rvalue::ChannelRecv {
+                                ch: b_op,
+                                elem_ty: elem_ty.clone(),
+                            },
+                            elem_ty.clone(),
+                        );
+                        Ok((Operand::Copy(id), elem_ty))
+                    }
                     (Type::List(_), "len") => {
                         let id = self.assign_to_new_local(Rvalue::ListLen(b_op), Type::Int);
                         Ok((Operand::Copy(id), Type::Int))
@@ -2607,6 +2729,8 @@ fn mangle_type_arg(ty: &Type) -> String {
         Type::Unit => "Unit".to_string(),
         Type::List(t) => format!("List_{}", mangle_type_arg(t)),
         Type::Map(k, v) => format!("Map_{}_{}", mangle_type_arg(k), mangle_type_arg(v)),
+        Type::Task(t) => format!("Task_{}", mangle_type_arg(t)),
+        Type::Channel(t) => format!("Channel_{}", mangle_type_arg(t)),
         Type::Option(t) => format!("Option_{}", mangle_type_arg(t)),
         Type::Result(o, e) => format!("Result_{}_{}", mangle_type_arg(o), mangle_type_arg(e)),
         Type::Struct(n) | Type::Enum(n) | Type::Param(n) => n.clone(),

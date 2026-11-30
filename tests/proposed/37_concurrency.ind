@@ -1,0 +1,23 @@
+fn compute(x: Int): Int {
+    x * x
+}
+
+fn main() {
+    let base = 10
+    let t1 = spawn(|| compute(5) + base)
+    let t2 = spawn(|| "done:{base}")
+    print(t1.join())
+    print(t2.join())
+
+    let ch: Channel<Int> = Channel.new()
+    let producer = spawn(|| {
+        ch.send(10)
+        ch.send(20)
+        ch.send(30)
+    })
+    let a = ch.recv()
+    let b = ch.recv()
+    let c = ch.recv()
+    producer.join()
+    print(a + b + c)
+}

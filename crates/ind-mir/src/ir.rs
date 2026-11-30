@@ -134,6 +134,19 @@ pub enum Rvalue {
         func: String,
         captures: Vec<(Operand, Type)>,
     },
+    Spawn {
+        func: Operand,
+        ret_ty: Type,
+    },
+    TaskJoin {
+        task: Operand,
+        ret_ty: Type,
+    },
+    ChannelNew(Type),
+    ChannelRecv {
+        ch: Operand,
+        elem_ty: Type,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +171,11 @@ pub enum MirStmt {
         map: Operand,
         key: Operand,
         val: Operand,
+    },
+    ChannelSend {
+        ch: Operand,
+        val: Operand,
+        elem_ty: Type,
     },
     Print(Operand, Type),
     Panic(Operand),
@@ -204,6 +222,11 @@ pub struct MirProgram {
 pub fn is_refcounted(ty: &Type) -> bool {
     matches!(
         ty,
-        Type::String | Type::List(_) | Type::Map(_, _) | Type::Fn(_, _)
+        Type::String
+            | Type::List(_)
+            | Type::Map(_, _)
+            | Type::Fn(_, _)
+            | Type::Task(_)
+            | Type::Channel(_)
     )
 }

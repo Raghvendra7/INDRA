@@ -59,6 +59,8 @@ impl<'a> MirCodegen<'a> {
             Type::Unit => "void".to_string(),
             Type::List(_) => "IndList".to_string(),
             Type::Map(_, _) => "IndMap".to_string(),
+            Type::Task(_) => "IndTask".to_string(),
+            Type::Channel(_) => "IndChan".to_string(),
             Type::Fn(_, _) => "IndClosure".to_string(),
             Type::Option(_) | Type::Result(_, _) => mangle_type(ty),
             Type::Struct(n) => format!("IndStruct_{n}"),
@@ -209,6 +211,34 @@ impl<'a> MirCodegen<'a> {
             }
         }
         out.push('\n');
+
+        let mut spawn_ret_types: Vec<Type> = Vec::new();
+        for f in &self.program.functions {
+            for bb in &f.blocks {
+                for stmt in &bb.stmts {
+                    if let MirStmt::Assign(_, Rvalue::Spawn { ret_ty, .. }) = stmt {
+                        if !spawn_ret_types.contains(ret_ty) {
+                            spawn_ret_types.push(ret_ty.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for rty in &spawn_ret_types {
+            let mangled = mangle_type(rty);
+            if *rty == Type::Unit {
+                let _ = writeln!(
+                    out,
+                    "static void* ind_spawn_tramp_{mangled}(void* _arg) {{\n    IndClosure c = (IndClosure)_arg;\n    ((void (*)(void*))c->fn)(c->env);\n    ind_closure_release(c);\n    return NULL;\n}}"
+                );
+            } else {
+                let cty = self.c_type(rty);
+                let _ = writeln!(
+                    out,
+                    "static void* ind_spawn_tramp_{mangled}(void* _arg) {{\n    IndClosure c = (IndClosure)_arg;\n    {cty} res = (({cty} (*)(void*))c->fn)(c->env);\n    ind_closure_release(c);\n    {cty}* box = ({cty}*)malloc(sizeof({cty}));\n    if (!box) ind_panic(\"out of memory\");\n    *box = res;\n    return (void*)box;\n}}"
+                );
+            }
+        }
 
         for f in &self.program.functions {
             self.emit_fn(&mut out, f)?;
@@ -371,6 +401,48 @@ impl<'a> MirCodegen<'a> {
                     );
                     let _ = writeln!(out, "    }}");
                 }
+            }
+            MirStmt::Assign(id, Rvalue::Spawn { func, ret_ty }) => {
+                let lname = local_name(*id);
+                let fop = emit_op(func);
+                let mangled = mangle_type(ret_ty);
+                let _ = writeln!(
+                    out,
+                    "    {lname} = ind_task_spawn({fop}, ind_spawn_tramp_{mangled});"
+                );
+            }
+            MirStmt::Assign(id, Rvalue::TaskJoin { task, ret_ty }) => {
+                let top = emit_op(task);
+                if *ret_ty == Type::Unit {
+                    let _ = writeln!(out, "    ind_task_join({top});");
+                } else {
+                    let lname = local_name(*id);
+                    let cty = self.c_type(ret_ty);
+                    let _ = writeln!(out, "    {{");
+                    let _ = writeln!(out, "        void* _jres = ind_task_join({top});");
+                    let _ = writeln!(out, "        {lname} = *({cty}*)_jres;");
+                    let _ = writeln!(out, "        free(_jres);");
+                    let _ = writeln!(out, "    }}");
+                }
+            }
+            MirStmt::Assign(id, Rvalue::ChannelNew(elem_ty)) => {
+                let lname = local_name(*id);
+                let ecty = self.c_field_type(elem_ty);
+                let _ = writeln!(out, "    {lname} = ind_chan_new(sizeof({ecty}));");
+            }
+            MirStmt::Assign(id, Rvalue::ChannelRecv { ch, .. }) => {
+                let lname = local_name(*id);
+                let chop = emit_op(ch);
+                let _ = writeln!(out, "    ind_chan_recv({chop}, &{lname});");
+            }
+            MirStmt::ChannelSend { ch, val, elem_ty } => {
+                let chop = emit_op(ch);
+                let vop = emit_op(val);
+                let ecty = self.c_field_type(elem_ty);
+                let _ = writeln!(
+                    out,
+                    "    {{ {ecty} _ctmp = {vop}; ind_chan_send({chop}, &_ctmp); }}"
+                );
             }
             MirStmt::Assign(id, Rvalue::MapNew { key_ty, val_ty }) => {
                 let lname = local_name(*id);
@@ -550,6 +622,12 @@ impl<'a> MirCodegen<'a> {
                     Type::Fn(_, _) => {
                         let _ = writeln!(out, "    ind_closure_retain({lname});");
                     }
+                    Type::Task(_) => {
+                        let _ = writeln!(out, "    ind_task_retain({lname});");
+                    }
+                    Type::Channel(_) => {
+                        let _ = writeln!(out, "    ind_chan_retain({lname});");
+                    }
                     _ => {}
                 }
             }
@@ -567,6 +645,12 @@ impl<'a> MirCodegen<'a> {
                     }
                     Type::Fn(_, _) => {
                         let _ = writeln!(out, "    ind_closure_release({lname});");
+                    }
+                    Type::Task(_) => {
+                        let _ = writeln!(out, "    ind_task_release({lname});");
+                    }
+                    Type::Channel(_) => {
+                        let _ = writeln!(out, "    ind_chan_release({lname});");
                     }
                     _ => {}
                 }
@@ -706,7 +790,11 @@ impl<'a> MirCodegen<'a> {
             | Rvalue::MapNew { .. }
             | Rvalue::MapGet { .. }
             | Rvalue::MapContains { .. }
-            | Rvalue::MakeClosure { .. } => unreachable!("handled in emit_stmt"),
+            | Rvalue::MakeClosure { .. }
+            | Rvalue::Spawn { .. }
+            | Rvalue::TaskJoin { .. }
+            | Rvalue::ChannelNew(_)
+            | Rvalue::ChannelRecv { .. } => unreachable!("handled in emit_stmt"),
             Rvalue::MapLen(base) => format!("((int64_t)({})->len)", emit_op(base)),
             Rvalue::MapKeys { base, .. } => format!("ind_map_keys({})", emit_op(base)),
             Rvalue::ListIndex { base, index } => {
@@ -804,6 +892,8 @@ fn emit_op(op: &Operand) -> String {
 }
 
 const RC_RUNTIME: &str = r#"
+#include <pthread.h>
+
 static void ind_str_retain(IndStr s) {
     if (s) s->rc++;
 }
@@ -1111,6 +1201,125 @@ static void ind_closure_release(IndClosure c) {
     if (c && --c->rc == 0) {
         if (c->drop_env && c->env) c->drop_env(c->env);
         free(c);
+    }
+}
+
+typedef struct {
+    int64_t rc;
+    pthread_t thread;
+    void* result;
+    int joined;
+} IndTaskObj;
+typedef IndTaskObj* IndTask;
+
+static IndTask ind_task_spawn(IndClosure c, void* (*trampoline)(void*)) {
+    IndTask t = (IndTask)malloc(sizeof(IndTaskObj));
+    if (!t) ind_panic("out of memory");
+    t->rc = 1;
+    t->result = NULL;
+    t->joined = 0;
+    ind_closure_retain(c);
+    if (pthread_create(&t->thread, NULL, trampoline, (void*)c) != 0) {
+        ind_panic("pthread_create failed");
+    }
+    return t;
+}
+
+static void* ind_task_join(IndTask t) {
+    if (!t->joined) {
+        pthread_join(t->thread, &t->result);
+        t->joined = 1;
+    }
+    return t->result;
+}
+
+static void ind_task_retain(IndTask t) {
+    if (t) t->rc++;
+}
+
+static void ind_task_release(IndTask t) {
+    if (t && --t->rc == 0) {
+        if (!t->joined) pthread_join(t->thread, NULL);
+        free(t);
+    }
+}
+
+typedef struct IndChanNode {
+    void* data;
+    struct IndChanNode* next;
+} IndChanNode;
+
+typedef struct {
+    int64_t rc;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    IndChanNode* head;
+    IndChanNode* tail;
+    size_t elem_size;
+} IndChanObj;
+typedef IndChanObj* IndChan;
+
+static IndChan ind_chan_new(size_t elem_size) {
+    IndChan ch = (IndChan)malloc(sizeof(IndChanObj));
+    if (!ch) ind_panic("out of memory");
+    ch->rc = 1;
+    pthread_mutex_init(&ch->mu, NULL);
+    pthread_cond_init(&ch->cv, NULL);
+    ch->head = NULL;
+    ch->tail = NULL;
+    ch->elem_size = elem_size > 0 ? elem_size : 1;
+    return ch;
+}
+
+static void ind_chan_send(IndChan ch, const void* val) {
+    IndChanNode* node = (IndChanNode*)malloc(sizeof(IndChanNode));
+    if (!node) ind_panic("out of memory");
+    node->data = malloc(ch->elem_size);
+    if (!node->data) ind_panic("out of memory");
+    memcpy(node->data, val, ch->elem_size);
+    node->next = NULL;
+    pthread_mutex_lock(&ch->mu);
+    if (ch->tail) {
+        ch->tail->next = node;
+        ch->tail = node;
+    } else {
+        ch->head = node;
+        ch->tail = node;
+    }
+    pthread_cond_signal(&ch->cv);
+    pthread_mutex_unlock(&ch->mu);
+}
+
+static void ind_chan_recv(IndChan ch, void* out) {
+    pthread_mutex_lock(&ch->mu);
+    while (!ch->head) {
+        pthread_cond_wait(&ch->cv, &ch->mu);
+    }
+    IndChanNode* node = ch->head;
+    ch->head = node->next;
+    if (!ch->head) ch->tail = NULL;
+    pthread_mutex_unlock(&ch->mu);
+    memcpy(out, node->data, ch->elem_size);
+    free(node->data);
+    free(node);
+}
+
+static void ind_chan_retain(IndChan ch) {
+    if (ch) ch->rc++;
+}
+
+static void ind_chan_release(IndChan ch) {
+    if (ch && --ch->rc == 0) {
+        IndChanNode* cur = ch->head;
+        while (cur) {
+            IndChanNode* nxt = cur->next;
+            free(cur->data);
+            free(cur);
+            cur = nxt;
+        }
+        pthread_mutex_destroy(&ch->mu);
+        pthread_cond_destroy(&ch->cv);
+        free(ch);
     }
 }
 

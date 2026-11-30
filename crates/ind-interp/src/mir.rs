@@ -1,8 +1,7 @@
 //! MIR interpreter for IND-RA Core 0.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
 
 use ind_mir::{MirFn, MirProgram, MirStmt, MirStrPart, Operand, Rvalue, Terminator};
 use ind_syntax::ast::UnaryOp;
@@ -88,7 +87,7 @@ impl<'a> MirInterp<'a> {
                         let lval = self.eval_op(list, &locals)?;
                         let ival = self.eval_op(item, &locals)?;
                         if let Value::List(l) = lval {
-                            l.borrow_mut().push(ival);
+                            l.lock().unwrap().push(ival);
                         } else {
                             return Err(RuntimeError::err("`push` on non-List"));
                         }
@@ -98,7 +97,7 @@ impl<'a> MirInterp<'a> {
                         let kval = self.eval_op(key, &locals)?;
                         let vval = self.eval_op(val, &locals)?;
                         if let Value::Map(entries) = mval {
-                            let mut entries = entries.borrow_mut();
+                            let mut entries = entries.lock().unwrap();
                             if let Some((_, existing)) =
                                 entries.iter_mut().find(|(ek, _)| map_key_eq(ek, &kval))
                             {
@@ -109,6 +108,15 @@ impl<'a> MirInterp<'a> {
                         } else {
                             return Err(RuntimeError::err("`set` on non-Map"));
                         }
+                    }
+                    MirStmt::ChannelSend { ch, val, .. } => {
+                        let Value::Channel(state) = self.eval_op(ch, &locals)? else {
+                            return Err(RuntimeError::err("ChannelSend on non-Channel"));
+                        };
+                        let v = self.eval_op(val, &locals)?;
+                        let (mu, cv) = &*state;
+                        mu.lock().unwrap().push_back(v);
+                        cv.notify_one();
                     }
                     MirStmt::Print(op, _) => {
                         let val = self.eval_op(op, &locals)?;
@@ -150,7 +158,7 @@ impl<'a> MirInterp<'a> {
         match callee {
             "args" => {
                 let items = self.cli_args.iter().cloned().map(Value::String).collect();
-                Ok(Value::List(Rc::new(RefCell::new(items))))
+                Ok(Value::List(Arc::new(Mutex::new(items))))
             }
             "read_stdin" => {
                 use std::io::Read;
@@ -360,7 +368,7 @@ impl<'a> MirInterp<'a> {
                     .iter()
                     .map(|i| self.eval_op(i, locals))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(Value::List(Rc::new(RefCell::new(vals))))
+                Ok(Value::List(Arc::new(Mutex::new(vals))))
             }
             Rvalue::ListIndex { base, index } => {
                 let Value::List(list) = self.eval_op(base, locals)? else {
@@ -369,7 +377,7 @@ impl<'a> MirInterp<'a> {
                 let Value::Int(idx) = self.eval_op(index, locals)? else {
                     return Err(RuntimeError::err("index must be Int"));
                 };
-                let borrowed = list.borrow();
+                let borrowed = list.lock().unwrap();
                 if idx < 0 || (idx as usize) >= borrowed.len() {
                     return Err(RuntimeError::panic(format!(
                         "index out of bounds: index {idx}, len {}",
@@ -382,17 +390,18 @@ impl<'a> MirInterp<'a> {
                 let Value::List(list) = self.eval_op(base, locals)? else {
                     return Err(RuntimeError::err("len on non-List"));
                 };
-                let len = list.borrow().len() as i64;
+                let len = list.lock().unwrap().len() as i64;
                 Ok(Value::Int(len))
             }
-            Rvalue::MapNew { .. } => Ok(Value::Map(Rc::new(RefCell::new(Vec::new())))),
+            Rvalue::MapNew { .. } => Ok(Value::Map(Arc::new(Mutex::new(Vec::new())))),
             Rvalue::MapGet { base, key, .. } => {
                 let Value::Map(entries) = self.eval_op(base, locals)? else {
                     return Err(RuntimeError::err("get on non-Map"));
                 };
                 let kval = self.eval_op(key, locals)?;
                 let found = entries
-                    .borrow()
+                    .lock()
+                    .unwrap()
                     .iter()
                     .find(|(ek, _)| map_key_eq(ek, &kval))
                     .map(|(_, v)| v.clone());
@@ -414,22 +423,31 @@ impl<'a> MirInterp<'a> {
                     return Err(RuntimeError::err("contains on non-Map"));
                 };
                 let kval = self.eval_op(key, locals)?;
-                let found = entries.borrow().iter().any(|(ek, _)| map_key_eq(ek, &kval));
+                let found = entries
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(ek, _)| map_key_eq(ek, &kval));
                 Ok(Value::Bool(found))
             }
             Rvalue::MapLen(base) => {
                 let Value::Map(entries) = self.eval_op(base, locals)? else {
                     return Err(RuntimeError::err("len on non-Map"));
                 };
-                let len = entries.borrow().len() as i64;
+                let len = entries.lock().unwrap().len() as i64;
                 Ok(Value::Int(len))
             }
             Rvalue::MapKeys { base, .. } => {
                 let Value::Map(entries) = self.eval_op(base, locals)? else {
                     return Err(RuntimeError::err("keys on non-Map"));
                 };
-                let keys = entries.borrow().iter().map(|(k, _)| k.clone()).collect();
-                Ok(Value::List(Rc::new(RefCell::new(keys))))
+                let keys = entries
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                Ok(Value::List(Arc::new(Mutex::new(keys))))
             }
             Rvalue::StringLen(base) => {
                 let Value::String(s) = self.eval_op(base, locals)? else {
@@ -442,7 +460,7 @@ impl<'a> MirInterp<'a> {
                     return Err(RuntimeError::err("lines on non-String"));
                 };
                 let lines = s.lines().map(|l| Value::String(l.to_string())).collect();
-                Ok(Value::List(Rc::new(RefCell::new(lines))))
+                Ok(Value::List(Arc::new(Mutex::new(lines))))
             }
             Rvalue::StringTrim(base) => {
                 let Value::String(s) = self.eval_op(base, locals)? else {
@@ -461,7 +479,7 @@ impl<'a> MirInterp<'a> {
                     .split(sep_s.as_str())
                     .map(|p| Value::String(p.to_string()))
                     .collect();
-                Ok(Value::List(Rc::new(RefCell::new(parts))))
+                Ok(Value::List(Arc::new(Mutex::new(parts))))
             }
             Rvalue::StringStartsWith { base, prefix } => {
                 let Value::String(s) = self.eval_op(base, locals)? else {
@@ -554,6 +572,57 @@ impl<'a> MirInterp<'a> {
                     func: func.clone(),
                     captures: cap_vals,
                 })
+            }
+            Rvalue::Spawn { func, .. } => {
+                let Value::Closure { func, captures } = self.eval_op(func, locals)? else {
+                    return Err(RuntimeError::err("spawn on non-Closure"));
+                };
+                let prog_cloned = self.program.clone();
+                let cli_args = self.cli_args.clone();
+                let handle = std::thread::spawn(move || {
+                    let mut functions = HashMap::new();
+                    for f in &prog_cloned.functions {
+                        functions.insert(f.name.clone(), f);
+                    }
+                    let target = functions
+                        .get(&func)
+                        .copied()
+                        .ok_or_else(|| RuntimeError::err(format!("unknown closure `{func}`")))?;
+                    let interp = MirInterp {
+                        program: &prog_cloned,
+                        functions,
+                        cli_args,
+                    };
+                    interp.call_fn(target, captures)
+                });
+                Ok(Value::Task(Arc::new(Mutex::new(Some(handle)))))
+            }
+            Rvalue::TaskJoin { task, .. } => {
+                let Value::Task(handle) = self.eval_op(task, locals)? else {
+                    return Err(RuntimeError::err("join on non-Task"));
+                };
+                let jh = handle
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| RuntimeError::err("task already joined"))?;
+                jh.join()
+                    .map_err(|_| RuntimeError::err("spawned task panicked"))?
+            }
+            Rvalue::ChannelNew(_) => Ok(Value::Channel(Arc::new((
+                Mutex::new(VecDeque::new()),
+                Condvar::new(),
+            )))),
+            Rvalue::ChannelRecv { ch, .. } => {
+                let Value::Channel(state) = self.eval_op(ch, locals)? else {
+                    return Err(RuntimeError::err("recv on non-Channel"));
+                };
+                let (mu, cv) = &*state;
+                let mut q = mu.lock().unwrap();
+                while q.is_empty() {
+                    q = cv.wait(q).unwrap();
+                }
+                Ok(q.pop_front().unwrap())
             }
         }
     }

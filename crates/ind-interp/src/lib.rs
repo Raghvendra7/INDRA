@@ -3,14 +3,17 @@
 pub mod mir;
 pub use mir::{run_mir, run_mir_fn};
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 use ind_syntax::ast::*;
 
-#[derive(Debug, Clone, PartialEq)]
+pub type TaskHandle = Arc<Mutex<Option<JoinHandle<Result<Value, RuntimeError>>>>>;
+pub type ChannelState = Arc<(Mutex<VecDeque<Value>>, Condvar)>;
+
+#[derive(Debug, Clone)]
 pub enum Value {
     Int(i64),
     Float(f64),
@@ -25,13 +28,68 @@ pub enum Value {
         variant: String,
         payload: Vec<Value>,
     },
-    List(Rc<RefCell<Vec<Value>>>),
-    Map(Rc<RefCell<Vec<(Value, Value)>>>),
+    List(Arc<Mutex<Vec<Value>>>),
+    Map(Arc<Mutex<Vec<(Value, Value)>>>),
     Closure {
         func: String,
         captures: Vec<Value>,
     },
+    Task(TaskHandle),
+    Channel(ChannelState),
     Unit,
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::String(a), Value::String(b)) => a == b,
+            (
+                Value::Struct {
+                    name: na,
+                    fields: fa,
+                },
+                Value::Struct {
+                    name: nb,
+                    fields: fb,
+                },
+            ) => na == nb && fa == fb,
+            (
+                Value::Variant {
+                    enum_name: ea,
+                    variant: va,
+                    payload: pa,
+                },
+                Value::Variant {
+                    enum_name: eb,
+                    variant: vb,
+                    payload: pb,
+                },
+            ) => ea == eb && va == vb && pa == pb,
+            (Value::List(a), Value::List(b)) => {
+                Arc::ptr_eq(a, b) || *a.lock().unwrap() == *b.lock().unwrap()
+            }
+            (Value::Map(a), Value::Map(b)) => {
+                Arc::ptr_eq(a, b) || *a.lock().unwrap() == *b.lock().unwrap()
+            }
+            (
+                Value::Closure {
+                    func: fa,
+                    captures: ca,
+                },
+                Value::Closure {
+                    func: fb,
+                    captures: cb,
+                },
+            ) => fa == fb && ca == cb,
+            (Value::Task(a), Value::Task(b)) => Arc::ptr_eq(a, b),
+            (Value::Channel(a), Value::Channel(b)) => Arc::ptr_eq(a, b),
+            (Value::Unit, Value::Unit) => true,
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for Value {
@@ -45,9 +103,11 @@ impl fmt::Display for Value {
             Value::Variant {
                 enum_name, variant, ..
             } => write!(f, "{enum_name}.{variant}"),
-            Value::List(items) => write!(f, "<list len={}>", items.borrow().len()),
-            Value::Map(items) => write!(f, "<map len={}>", items.borrow().len()),
+            Value::List(items) => write!(f, "<list len={}>", items.lock().unwrap().len()),
+            Value::Map(items) => write!(f, "<map len={}>", items.lock().unwrap().len()),
             Value::Closure { func, .. } => write!(f, "<fn {func}>"),
+            Value::Task(_) => write!(f, "<task>"),
+            Value::Channel(_) => write!(f, "<channel>"),
             Value::Unit => write!(f, "()"),
         }
     }
@@ -337,7 +397,7 @@ impl Interpreter {
                         let Value::List(list) = v else {
                             return Err(RuntimeError::err("`for..of` requires a List"));
                         };
-                        let items = list.borrow().clone();
+                        let items = list.lock().unwrap().clone();
                         items
                     }
                 };
@@ -407,7 +467,7 @@ impl Interpreter {
                     }
                     vals.push(v);
                 }
-                Ok((Value::List(Rc::new(RefCell::new(vals))), Flow::None))
+                Ok((Value::List(Arc::new(Mutex::new(vals))), Flow::None))
             }
             Expr::StructLit { name, fields, .. } => {
                 let mut map = HashMap::with_capacity(fields.len());
@@ -465,7 +525,7 @@ impl Interpreter {
                 }
                 match (bval, ival) {
                     (Value::List(list), Value::Int(idx)) => {
-                        let borrowed = list.borrow();
+                        let borrowed = list.lock().unwrap();
                         if idx < 0 || (idx as usize) >= borrowed.len() {
                             return Err(RuntimeError::panic(format!(
                                 "index out of bounds: index {idx}, len {}",
@@ -592,7 +652,7 @@ impl Interpreter {
                         }
                         "args" => {
                             let items = self.cli_args.iter().cloned().map(Value::String).collect();
-                            Ok((Value::List(Rc::new(RefCell::new(items))), Flow::None))
+                            Ok((Value::List(Arc::new(Mutex::new(items))), Flow::None))
                         }
                         "read_stdin" => {
                             use std::io::Read;
@@ -695,13 +755,13 @@ impl Interpreter {
                         }
                         match (bval, name.as_str()) {
                             (Value::List(list), "len") => {
-                                Ok((Value::Int(list.borrow().len() as i64), Flow::None))
+                                Ok((Value::Int(list.lock().unwrap().len() as i64), Flow::None))
                             }
                             (Value::List(list), "push") => {
                                 let item = arg_vals.into_iter().next().ok_or_else(|| {
                                     RuntimeError::err("`push` expects 1 argument")
                                 })?;
-                                list.borrow_mut().push(item);
+                                list.lock().unwrap().push(item);
                                 Ok((Value::Unit, Flow::None))
                             }
                             (Value::String(s), "len") => {
@@ -710,7 +770,7 @@ impl Interpreter {
                             (Value::String(s), "lines") => {
                                 let lines =
                                     s.lines().map(|l| Value::String(l.to_string())).collect();
-                                Ok((Value::List(Rc::new(RefCell::new(lines))), Flow::None))
+                                Ok((Value::List(Arc::new(Mutex::new(lines))), Flow::None))
                             }
                             (Value::String(s), "contains") => {
                                 let Some(Value::String(sub)) = arg_vals.first() else {
