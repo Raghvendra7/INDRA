@@ -1,0 +1,4 @@
+fn main() {
+    print(tcp_listen("not_an_addr").is_err())
+    print(tcp_connect("not_an_addr").is_err())
+}

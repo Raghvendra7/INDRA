@@ -1,0 +1,29 @@
+fn run_server(listener: TcpListener): Result<Int, String> {
+    let conn = listener.accept()?
+    let msg = conn.read()?
+    conn.write("pong:{msg}")?
+    conn.close()
+    Ok(1)
+}
+
+fn run_client(port: Int): Result<String, String> {
+    let conn = tcp_connect("127.0.0.1:{port}")?
+    conn.write("ping")?
+    let reply = conn.read()?
+    conn.close()
+    Ok(reply)
+}
+
+fn main() {
+    match tcp_listen("127.0.0.1:0") {
+        Ok(listener) => {
+            let port = listener.port()
+            let srv = spawn(|| run_server(listener))
+            let reply = run_client(port).unwrap_or("err")
+            let _s = srv.join()
+            listener.close()
+            print(reply)
+        }
+        Err(e) => print("listen err: {e}"),
+    }
+}

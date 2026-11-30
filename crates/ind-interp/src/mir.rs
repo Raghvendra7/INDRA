@@ -469,6 +469,151 @@ impl<'a> MirInterp<'a> {
                     },
                 })
             }
+            "tcp_listen" => {
+                let Some(Value::String(addr)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("`tcp_listen` expects String"));
+                };
+                Ok(match std::net::TcpListener::bind(addr) {
+                    Ok(l) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Ok".to_string(),
+                        payload: vec![Value::TcpListener(Arc::new(Mutex::new(Some(l))))],
+                    },
+                    Err(e) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String(e.to_string())],
+                    },
+                })
+            }
+            "tcp_connect" => {
+                let Some(Value::String(addr)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("`tcp_connect` expects String"));
+                };
+                Ok(match std::net::TcpStream::connect(addr) {
+                    Ok(s) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Ok".to_string(),
+                        payload: vec![Value::TcpStream(Arc::new(Mutex::new(Some(s))))],
+                    },
+                    Err(e) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String(e.to_string())],
+                    },
+                })
+            }
+            "__tcp_listener_port" => {
+                let Some(Value::TcpListener(l)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("port on non-TcpListener"));
+                };
+                let port = l
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|lst| lst.local_addr().ok())
+                    .map(|a| a.port() as i64)
+                    .unwrap_or(0);
+                Ok(Value::Int(port))
+            }
+            "__tcp_listener_accept" => {
+                let Some(Value::TcpListener(l)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("accept on non-TcpListener"));
+                };
+                let cloned = l
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|lst| lst.try_clone().ok());
+                let Some(lst) = cloned else {
+                    return Ok(Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String("listener closed".to_string())],
+                    });
+                };
+                Ok(match lst.accept() {
+                    Ok((stream, _)) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Ok".to_string(),
+                        payload: vec![Value::TcpStream(Arc::new(Mutex::new(Some(stream))))],
+                    },
+                    Err(e) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String(e.to_string())],
+                    },
+                })
+            }
+            "__tcp_listener_close" => {
+                if let Some(Value::TcpListener(l)) = arg_vals.first() {
+                    *l.lock().unwrap() = None;
+                }
+                Ok(Value::Unit)
+            }
+            "__tcp_stream_write" => {
+                use std::io::Write;
+                let (Some(Value::TcpStream(s)), Some(Value::String(data))) =
+                    (arg_vals.first(), arg_vals.get(1))
+                else {
+                    return Err(RuntimeError::err("write on non-TcpStream"));
+                };
+                let mut guard = s.lock().unwrap();
+                let Some(stream) = guard.as_mut() else {
+                    return Ok(Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String("stream closed".to_string())],
+                    });
+                };
+                Ok(match stream.write_all(data.as_bytes()) {
+                    Ok(()) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Ok".to_string(),
+                        payload: vec![Value::Unit],
+                    },
+                    Err(e) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String(e.to_string())],
+                    },
+                })
+            }
+            "__tcp_stream_read" => {
+                use std::io::Read;
+                let Some(Value::TcpStream(s)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("read on non-TcpStream"));
+                };
+                let mut guard = s.lock().unwrap();
+                let Some(stream) = guard.as_mut() else {
+                    return Ok(Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String("stream closed".to_string())],
+                    });
+                };
+                let mut buf = [0u8; 4096];
+                Ok(match stream.read(&mut buf) {
+                    Ok(n) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Ok".to_string(),
+                        payload: vec![Value::String(
+                            String::from_utf8_lossy(&buf[..n]).to_string(),
+                        )],
+                    },
+                    Err(e) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String(e.to_string())],
+                    },
+                })
+            }
+            "__tcp_stream_close" => {
+                if let Some(Value::TcpStream(s)) = arg_vals.first() {
+                    *s.lock().unwrap() = None;
+                }
+                Ok(Value::Unit)
+            }
             _ => {
                 let func = self
                     .functions

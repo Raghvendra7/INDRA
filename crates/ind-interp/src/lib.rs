@@ -37,6 +37,8 @@ pub enum Value {
     },
     Task(TaskHandle),
     Channel(ChannelState),
+    TcpListener(Arc<Mutex<Option<std::net::TcpListener>>>),
+    TcpStream(Arc<Mutex<Option<std::net::TcpStream>>>),
     Unit,
 }
 
@@ -90,6 +92,8 @@ impl PartialEq for Value {
             ) => fa == fb && ca == cb,
             (Value::Task(a), Value::Task(b)) => Arc::ptr_eq(a, b),
             (Value::Channel(a), Value::Channel(b)) => Arc::ptr_eq(a, b),
+            (Value::TcpListener(a), Value::TcpListener(b)) => Arc::ptr_eq(a, b),
+            (Value::TcpStream(a), Value::TcpStream(b)) => Arc::ptr_eq(a, b),
             (Value::Unit, Value::Unit) => true,
             _ => false,
         }
@@ -113,6 +117,8 @@ impl fmt::Display for Value {
             Value::Closure { func, .. } => write!(f, "<fn {func}>"),
             Value::Task(_) => write!(f, "<task>"),
             Value::Channel(_) => write!(f, "<channel>"),
+            Value::TcpListener(_) => write!(f, "<tcp_listener>"),
+            Value::TcpStream(_) => write!(f, "<tcp_stream>"),
             Value::Unit => write!(f, "()"),
         }
     }

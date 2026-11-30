@@ -281,5 +281,7 @@ pub fn is_refcounted(ty: &Type) -> bool {
             | Type::Fn(_, _)
             | Type::Task(_)
             | Type::Channel(_)
+            | Type::TcpListener
+            | Type::TcpStream
     )
 }

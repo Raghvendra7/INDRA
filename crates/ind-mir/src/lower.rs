@@ -154,6 +154,8 @@ impl ProgramLowerer {
                 "Channel" if args.len() == 1 => {
                     Type::Channel(Box::new(self.resolve_type(&args[0])))
                 }
+                "TcpListener" => Type::TcpListener,
+                "TcpStream" => Type::TcpStream,
                 "Option" if args.len() == 1 => Type::Option(Box::new(self.resolve_type(&args[0]))),
                 "Result" if args.len() == 2 => Type::Result(
                     Box::new(self.resolve_type(&args[0])),
@@ -1815,6 +1817,28 @@ impl<'a> FnLowerer<'a> {
                     });
                     Ok((Operand::Copy(id), res_ty))
                 }
+                "tcp_listen" => {
+                    let (a_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                    let res_ty = Type::Result(Box::new(Type::TcpListener), Box::new(Type::String));
+                    let id = self.alloc_local(None, res_ty.clone());
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "tcp_listen".to_string(),
+                        args: vec![a_op],
+                    });
+                    Ok((Operand::Copy(id), res_ty))
+                }
+                "tcp_connect" => {
+                    let (a_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                    let res_ty = Type::Result(Box::new(Type::TcpStream), Box::new(Type::String));
+                    let id = self.alloc_local(None, res_ty.clone());
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "tcp_connect".to_string(),
+                        args: vec![a_op],
+                    });
+                    Ok((Operand::Copy(id), res_ty))
+                }
                 "map_new" => {
                     let (key_ty, val_ty) = match expected {
                         Some(Type::Map(k, v)) => ((**k).clone(), (**v).clone()),
@@ -2122,6 +2146,63 @@ impl<'a> FnLowerer<'a> {
                             elem_ty.clone(),
                         );
                         Ok((Operand::Copy(id), elem_ty))
+                    }
+                    (Type::TcpListener, "port") => {
+                        let id = self.alloc_local(None, Type::Int);
+                        self.push_stmt(MirStmt::Call {
+                            dst: Some(id),
+                            callee: "__tcp_listener_port".to_string(),
+                            args: vec![b_op],
+                        });
+                        Ok((Operand::Copy(id), Type::Int))
+                    }
+                    (Type::TcpListener, "accept") => {
+                        let res_ty =
+                            Type::Result(Box::new(Type::TcpStream), Box::new(Type::String));
+                        let id = self.alloc_local(None, res_ty.clone());
+                        self.push_stmt(MirStmt::Call {
+                            dst: Some(id),
+                            callee: "__tcp_listener_accept".to_string(),
+                            args: vec![b_op],
+                        });
+                        Ok((Operand::Copy(id), res_ty))
+                    }
+                    (Type::TcpListener, "close") => {
+                        self.push_stmt(MirStmt::Call {
+                            dst: None,
+                            callee: "__tcp_listener_close".to_string(),
+                            args: vec![b_op],
+                        });
+                        Ok((Operand::Unit, Type::Unit))
+                    }
+                    (Type::TcpStream, "write") => {
+                        let (data_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                        let res_ty = Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+                        let id = self.alloc_local(None, res_ty.clone());
+                        self.push_stmt(MirStmt::Call {
+                            dst: Some(id),
+                            callee: "__tcp_stream_write".to_string(),
+                            args: vec![b_op, data_op],
+                        });
+                        Ok((Operand::Copy(id), res_ty))
+                    }
+                    (Type::TcpStream, "read") => {
+                        let res_ty = Type::Result(Box::new(Type::String), Box::new(Type::String));
+                        let id = self.alloc_local(None, res_ty.clone());
+                        self.push_stmt(MirStmt::Call {
+                            dst: Some(id),
+                            callee: "__tcp_stream_read".to_string(),
+                            args: vec![b_op],
+                        });
+                        Ok((Operand::Copy(id), res_ty))
+                    }
+                    (Type::TcpStream, "close") => {
+                        self.push_stmt(MirStmt::Call {
+                            dst: None,
+                            callee: "__tcp_stream_close".to_string(),
+                            args: vec![b_op],
+                        });
+                        Ok((Operand::Unit, Type::Unit))
                     }
                     (Type::Set(_), "len") => {
                         let id = self.assign_to_new_local(Rvalue::SetLen(b_op), Type::Int);
@@ -3656,6 +3737,8 @@ fn mangle_type_arg(ty: &Type) -> String {
         Type::Set(t) => format!("Set_{}", mangle_type_arg(t)),
         Type::Task(t) => format!("Task_{}", mangle_type_arg(t)),
         Type::Channel(t) => format!("Channel_{}", mangle_type_arg(t)),
+        Type::TcpListener => "TcpListener".to_string(),
+        Type::TcpStream => "TcpStream".to_string(),
         Type::Option(t) => format!("Option_{}", mangle_type_arg(t)),
         Type::Result(o, e) => format!("Result_{}_{}", mangle_type_arg(o), mangle_type_arg(e)),
         Type::Struct(n) | Type::Enum(n) | Type::Param(n) => n.clone(),

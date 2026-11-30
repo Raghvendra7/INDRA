@@ -61,6 +61,7 @@ impl<'a> MirCodegen<'a> {
             Type::Map(_, _) | Type::Set(_) => "IndMap".to_string(),
             Type::Task(_) => "IndTask".to_string(),
             Type::Channel(_) => "IndChan".to_string(),
+            Type::TcpListener | Type::TcpStream => "IndSocket".to_string(),
             Type::Fn(_, _) => "IndClosure".to_string(),
             Type::Option(_) | Type::Result(_, _) => mangle_type(ty),
             Type::Struct(n) => format!("IndStruct_{n}"),
@@ -732,6 +733,52 @@ impl<'a> MirCodegen<'a> {
                         let _ = writeln!(out, "    {{ if (ind_create_dir(({p})->data)) {{ {lname}.tag = 0; }} else {{ {lname}.tag = 1; {lname}.err = ind_str_lit(\"mkdir failed\"); }} }}");
                     }
                 }
+                "tcp_listen" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let a = emit_op(&args[0]);
+                        let _ = writeln!(out, "    {{ IndStr _err = NULL; IndSocket _ok = ind_tcp_listen({a}, &_err); if (_ok) {{ {lname}.tag = 0; {lname}.ok = _ok; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
+                    }
+                }
+                "tcp_connect" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let a = emit_op(&args[0]);
+                        let _ = writeln!(out, "    {{ IndStr _err = NULL; IndSocket _ok = ind_tcp_connect({a}, &_err); if (_ok) {{ {lname}.tag = 0; {lname}.ok = _ok; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
+                    }
+                }
+                "__tcp_listener_port" => {
+                    if let Some(d) = dst {
+                        let l = emit_op(&args[0]);
+                        let _ = writeln!(out, "    {} = (int64_t)({l})->port;", local_name(*d));
+                    }
+                }
+                "__tcp_listener_accept" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let l = emit_op(&args[0]);
+                        let _ = writeln!(out, "    {{ IndStr _err = NULL; IndSocket _ok = ind_tcp_accept({l}, &_err); if (_ok) {{ {lname}.tag = 0; {lname}.ok = _ok; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
+                    }
+                }
+                "__tcp_listener_close" | "__tcp_stream_close" => {
+                    let s = emit_op(&args[0]);
+                    let _ = writeln!(out, "    ind_socket_close({s});");
+                }
+                "__tcp_stream_write" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let s = emit_op(&args[0]);
+                        let data = emit_op(&args[1]);
+                        let _ = writeln!(out, "    {{ IndStr _err = NULL; if (ind_tcp_write({s}, {data}, &_err)) {{ {lname}.tag = 0; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
+                    }
+                }
+                "__tcp_stream_read" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let s = emit_op(&args[0]);
+                        let _ = writeln!(out, "    {{ IndStr _err = NULL; IndStr _ok = ind_tcp_read({s}, &_err); if (_ok) {{ {lname}.tag = 0; {lname}.ok = _ok; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
+                    }
+                }
                 _ => {
                     let arg_strs: Vec<String> = args.iter().map(emit_op).collect();
                     let call = format!("{}({})", c_fn_name(callee), arg_strs.join(", "));
@@ -803,6 +850,9 @@ impl<'a> MirCodegen<'a> {
                     Type::Channel(_) => {
                         let _ = writeln!(out, "    ind_chan_retain({lname});");
                     }
+                    Type::TcpListener | Type::TcpStream => {
+                        let _ = writeln!(out, "    ind_socket_retain({lname});");
+                    }
                     _ => {}
                 }
             }
@@ -826,6 +876,9 @@ impl<'a> MirCodegen<'a> {
                     }
                     Type::Channel(_) => {
                         let _ = writeln!(out, "    ind_chan_release({lname});");
+                    }
+                    Type::TcpListener | Type::TcpStream => {
+                        let _ = writeln!(out, "    ind_socket_release({lname});");
                     }
                     _ => {}
                 }
@@ -1106,12 +1159,16 @@ fn emit_op(op: &Operand) -> String {
 
 const RC_RUNTIME: &str = r#"
 #define _POSIX_C_SOURCE 200809L
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <netinet/in.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
+#include <unistd.h>
 
 static IndStr ind_str_upper(IndStr s) {
     char* buf = (char*)malloc(s->len + 1);
@@ -1781,6 +1838,151 @@ static void ind_chan_release(IndChan ch) {
         pthread_cond_destroy(&ch->cv);
         free(ch);
     }
+}
+
+typedef struct {
+    int64_t rc;
+    int fd;
+    uint16_t port;
+} IndSocketObj;
+typedef IndSocketObj* IndSocket;
+
+static IndSocket ind_socket_new(int fd, uint16_t port) {
+    IndSocket s = (IndSocket)malloc(sizeof(IndSocketObj));
+    if (!s) ind_panic("out of memory");
+    s->rc = 1;
+    s->fd = fd;
+    s->port = port;
+    return s;
+}
+
+static void ind_socket_retain(IndSocket s) {
+    if (s) s->rc++;
+}
+
+static void ind_socket_close(IndSocket s) {
+    if (s && s->fd >= 0) {
+        close(s->fd);
+        s->fd = -1;
+    }
+}
+
+static void ind_socket_release(IndSocket s) {
+    if (s && --s->rc == 0) {
+        if (s->fd >= 0) close(s->fd);
+        free(s);
+    }
+}
+
+static bool ind_parse_sockaddr(const char* addr, struct sockaddr_in* out) {
+    const char* colon = strrchr(addr, ':');
+    if (!colon) return false;
+    size_t ip_len = (size_t)(colon - addr);
+    if (ip_len == 0 || ip_len >= 64) return false;
+    char ip[64];
+    memcpy(ip, addr, ip_len);
+    ip[ip_len] = '\0';
+    int port = atoi(colon + 1);
+    if (port < 0 || port > 65535) return false;
+    memset(out, 0, sizeof(*out));
+    out->sin_family = AF_INET;
+    out->sin_port = htons((uint16_t)port);
+    return inet_pton(AF_INET, ip, &out->sin_addr) == 1;
+}
+
+static IndSocket ind_tcp_listen(IndStr addr, IndStr* out_err) {
+    struct sockaddr_in sa;
+    if (!ind_parse_sockaddr(addr->data, &sa)) {
+        *out_err = ind_str_lit("invalid socket address");
+        return NULL;
+    }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        *out_err = ind_str_lit("socket failed");
+        return NULL;
+    }
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    if (bind(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0) {
+        close(fd);
+        *out_err = ind_str_lit("bind failed");
+        return NULL;
+    }
+    if (listen(fd, 64) < 0) {
+        close(fd);
+        *out_err = ind_str_lit("listen failed");
+        return NULL;
+    }
+    struct sockaddr_in bound;
+    socklen_t len = sizeof(bound);
+    uint16_t port = 0;
+    if (getsockname(fd, (struct sockaddr*)&bound, &len) == 0) {
+        port = ntohs(bound.sin_port);
+    }
+    return ind_socket_new(fd, port);
+}
+
+static IndSocket ind_tcp_accept(IndSocket l, IndStr* out_err) {
+    if (!l || l->fd < 0) {
+        *out_err = ind_str_lit("listener closed");
+        return NULL;
+    }
+    int cfd = accept(l->fd, NULL, NULL);
+    if (cfd < 0) {
+        *out_err = ind_str_lit("accept failed");
+        return NULL;
+    }
+    return ind_socket_new(cfd, 0);
+}
+
+static IndSocket ind_tcp_connect(IndStr addr, IndStr* out_err) {
+    struct sockaddr_in sa;
+    if (!ind_parse_sockaddr(addr->data, &sa)) {
+        *out_err = ind_str_lit("invalid socket address");
+        return NULL;
+    }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        *out_err = ind_str_lit("socket failed");
+        return NULL;
+    }
+    if (connect(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0) {
+        close(fd);
+        *out_err = ind_str_lit("connect failed");
+        return NULL;
+    }
+    return ind_socket_new(fd, 0);
+}
+
+static bool ind_tcp_write(IndSocket s, IndStr data, IndStr* out_err) {
+    if (!s || s->fd < 0) {
+        *out_err = ind_str_lit("stream closed");
+        return false;
+    }
+    size_t sent = 0;
+    while (sent < data->len) {
+        ssize_t n = send(s->fd, data->data + sent, data->len - sent, 0);
+        if (n <= 0) {
+            *out_err = ind_str_lit("send failed");
+            return false;
+        }
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+static IndStr ind_tcp_read(IndSocket s, IndStr* out_err) {
+    if (!s || s->fd < 0) {
+        *out_err = ind_str_lit("stream closed");
+        return NULL;
+    }
+    char buf[4096];
+    ssize_t n = recv(s->fd, buf, sizeof(buf), 0);
+    if (n < 0) {
+        *out_err = ind_str_lit("recv failed");
+        return NULL;
+    }
+    return ind_str_slice(buf, (size_t)n);
 }
 
 "#;

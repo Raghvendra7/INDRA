@@ -170,6 +170,8 @@ impl Codegen {
             | Type::Task(_)
             | Type::Channel(_)
             | Type::Set(_)
+            | Type::TcpListener
+            | Type::TcpStream
             | Type::Fn(_, _) => "int64_t".to_string(),
         }
     }
@@ -1098,6 +1100,8 @@ fn mangle_type(ty: &Type) -> String {
         Type::Set(t) => format!("Set_{}", mangle_type(t)),
         Type::Task(t) => format!("Task_{}", mangle_type(t)),
         Type::Channel(t) => format!("Channel_{}", mangle_type(t)),
+        Type::TcpListener => "TcpListener".to_string(),
+        Type::TcpStream => "TcpStream".to_string(),
         Type::Option(t) => format!("IndOpt_{}", mangle_type(t)),
         Type::Result(ok, err) => format!("IndRes_{}_{}", mangle_type(ok), mangle_type(err)),
         Type::Struct(n) | Type::Enum(n) => n.clone(),

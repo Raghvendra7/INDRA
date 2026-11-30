@@ -22,6 +22,8 @@ pub enum Type {
     Set(Box<Type>),
     Task(Box<Type>),
     Channel(Box<Type>),
+    TcpListener,
+    TcpStream,
     Option(Box<Type>),
     Result(Box<Type>, Box<Type>),
     Struct(String),
@@ -46,6 +48,8 @@ impl fmt::Display for Type {
             Type::Set(t) => write!(f, "Set<{t}>"),
             Type::Task(t) => write!(f, "Task<{t}>"),
             Type::Channel(t) => write!(f, "Channel<{t}>"),
+            Type::TcpListener => write!(f, "TcpListener"),
+            Type::TcpStream => write!(f, "TcpStream"),
             Type::Option(t) => write!(f, "Option<{t}>"),
             Type::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
             Type::Struct(n) | Type::Enum(n) | Type::Param(n) => write!(f, "{n}"),
@@ -155,6 +159,8 @@ impl Checker {
                 "Channel" if args.len() == 1 => {
                     Type::Channel(Box::new(self.resolve_type(&args[0])))
                 }
+                "TcpListener" => Type::TcpListener,
+                "TcpStream" => Type::TcpStream,
                 "Option" if args.len() == 1 => Type::Option(Box::new(self.resolve_type(&args[0]))),
                 "Result" if args.len() == 2 => Type::Result(
                     Box::new(self.resolve_type(&args[0])),
@@ -1197,6 +1203,30 @@ impl Checker {
                     }
                     Type::Result(Box::new(Type::Unit), Box::new(Type::String))
                 }
+                "tcp_listen" => {
+                    if let Some(arg_ty) = arg_tys.first() {
+                        if !types_compatible(&Type::String, arg_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `String`, found `{arg_ty}`"),
+                                args[0].span(),
+                            ));
+                        }
+                    }
+                    Type::Result(Box::new(Type::TcpListener), Box::new(Type::String))
+                }
+                "tcp_connect" => {
+                    if let Some(arg_ty) = arg_tys.first() {
+                        if !types_compatible(&Type::String, arg_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `String`, found `{arg_ty}`"),
+                                args[0].span(),
+                            ));
+                        }
+                    }
+                    Type::Result(Box::new(Type::TcpStream), Box::new(Type::String))
+                }
                 "map_new" => Type::Map(Box::new(Type::Unknown), Box::new(Type::Unknown)),
                 "set_new" => Type::Set(Box::new(Type::Unknown)),
                 "channel_new" => Type::Channel(Box::new(Type::Unknown)),
@@ -1539,6 +1569,26 @@ impl Checker {
                         Type::Unit
                     }
                     (Type::Channel(inner), "recv") => *inner,
+                    (Type::TcpListener, "port") => Type::Int,
+                    (Type::TcpListener, "accept") => {
+                        Type::Result(Box::new(Type::TcpStream), Box::new(Type::String))
+                    }
+                    (Type::TcpListener, "close") | (Type::TcpStream, "close") => Type::Unit,
+                    (Type::TcpStream, "write") => {
+                        if let Some(arg_ty) = arg_tys.first() {
+                            if !types_compatible(&Type::String, arg_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `String`, found `{arg_ty}`"),
+                                    args[0].span(),
+                                ));
+                            }
+                        }
+                        Type::Result(Box::new(Type::Unit), Box::new(Type::String))
+                    }
+                    (Type::TcpStream, "read") => {
+                        Type::Result(Box::new(Type::String), Box::new(Type::String))
+                    }
                     (Type::Set(inner), "insert") => {
                         if let Some(arg_ty) = arg_tys.first() {
                             if !types_compatible(&inner, arg_ty) {
