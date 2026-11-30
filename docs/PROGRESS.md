@@ -3,19 +3,21 @@
 ## Summary
 All Core 0 (Levels 0-7) + M3 + M4 + M5 stdlib/DX milestones complete and merged into `main`!
 - Conformance + diagnostics: 21/21 passing (`indra run` via MIR interpreter + `indra check --format=json` covering E0001, E0002, E0004, E0005).
-- Native C11 backend (`--mode build`): 17/17 conformance + all 21 proposed tests (`18`–`38`) passing with refcounted `IndStr`/`IndList`/`IndMap`/`IndClosure`/`IndTask`/`IndChan` and checked `i64` arithmetic.
-- Stdlib v0 (`spec/03-stdlib-v0.md` DRAFT) & M5–M7 builtins: `args`, `read_stdin`, `read_file`, `write_file`, `env_var`, `json_get`, `parse_int`, `Map<K, V>`, `Set<T>` (`Set.new`/`set_new`, `insert`, `contains`, `remove`, `len`, `to_list`), `Option` combinators (`is_some`, `is_none`, `unwrap_or`, `map`), `Result` combinators (`is_ok`, `is_err`, `unwrap_or`), `Task<T>` (`spawn`, `.join()`), `Channel<T>` (`channel_new`/`Channel.new`, `.send()`, `.recv()`), `List.fold`, `String.lines`, `String.contains`, `String.trim`, `String.split`, `String.starts_with`, `String.ends_with`, `String.replace` + `examples/log_filter.ind`.
+- Native C11 backend (`--mode build`): 17/17 conformance + all 23 proposed tests (`18`–`40`) passing with refcounted `IndStr`/`IndList`/`IndMap`/`IndClosure`/`IndTask`/`IndChan` and checked `i64` arithmetic.
+- Stdlib v0 (`spec/03-stdlib-v0.md` DRAFT) & M5–M8 builtins: `args`, `read_stdin`, `read_file`, `write_file`, `env_var`, `json_get`, `parse_int`, `Map<K, V>`, `Set<T>` (`Set.new`/`set_new`, `insert`, `contains`, `remove`, `len`, `to_list`), `Option` combinators (`is_some`, `is_none`, `unwrap_or`, `map`, `and_then`), `Result` combinators (`is_ok`, `is_err`, `unwrap_or`, `map`, `and_then`), `Task<T>` (`spawn`, `.join()`), `Channel<T>` (`channel_new`/`Channel.new`, `.send()`, `.recv()`), `List.map`/`filter`/`fold`/`any`/`all`/`find`/`join`, `String.lines`/`contains`/`trim`/`split`/`starts_with`/`ends_with`/`replace`/`to_upper`/`to_lower` + `examples/log_filter.ind`.
 - Tooling & DX: `indra fmt`, `indra test` (`#[test]` + `assert`), `indra init`, `indra add` (path + `--git`), `indra fetch` (`indra.toml` + `indra.lock`), `indra doc` (`///` + `//@`), `indra repl`, `indra lsp` (diagnostics, formatting, go-to-definition).
-- Language features: `|>` pipe operator, `defer`, multi-file & package `import`, `Float` ops, generic `struct`/`enum`/`fn`, `impl` methods, named/default args, multi-line `"""..."""` strings, `trait` + `impl Trait for Type`, struct destructuring `let`, first-class closures with captures (`fn(T): R`, `|x: T| expr`, `|| expr`), concurrency (`spawn`, `Task<T>`, `Channel<T>`), and `List.map`/`List.filter`/`List.fold`.
+- Language features: `|>` pipe operator, `defer`, multi-file & package `import`, `Float` ops, generic `struct`/`enum`/`fn`, `impl` methods, named/default args, multi-line `"""..."""` strings, `trait` + `impl Trait for Type`, struct destructuring `let`, `match` guards (`if cond =>`), first-class closures with captures (`fn(T): R`, `|x: T| expr`, `|| expr`), and concurrency (`spawn`, `Task<T>`, `Channel<T>`).
 
 ## Current level / pass count
-- Level: 7 + M3 + M4 + M5 + M6 + M7 (`Set<T>`, `Option`/`Result` combinators, `indra repl`)
-- Conformance: 21/21 (run + diagnostics), 17/17 (native C11 build), 21/21 proposed tests (`18`–`38` in both run and build modes)
+- Level: 7 + M3–M8 (`match` guards, `Result`/`Option` `map` & `and_then`, `List.any`/`all`/`find`/`join`, `String.to_upper`/`to_lower`)
+- Conformance: 21/21 (run + diagnostics), 17/17 (native C11 build), 23/23 proposed tests (`18`–`40` in both run and build modes)
 
 ## Next step
-M8+ next options: Cranelift/LLVM native backend, `indra.toml` remote registry/semver, or `Result.map`/`and_then` & `match` guards.
+M9+ next options: Cranelift/LLVM native backend, `indra.toml` remote registry/semver, or file/HTTP networking stdlib.
 
 ## Log
+- 2026-11-30: Added `List.any`/`all`/`find`/`join` and `String.to_upper`/`to_lower` across typechecker, MIR, interpreter, and C11 runtime (test 40).
+- 2026-11-30: Added `match` guards (`pattern if cond =>`) and `Result.map`/`and_then` + `Option.and_then` (test 39).
 - 2026-11-30: Added interactive `indra repl` with persistent definitions, `let` bindings, and multi-line blocks.
 - 2026-11-30: Added `Set<T>` (`Set.new`, `insert`, `contains`, `remove`, `len`, `to_list`), `Option` (`is_some`, `is_none`, `unwrap_or`, `map`), and `Result` (`is_ok`, `is_err`, `unwrap_or`) combinators across typechecker, MIR, interpreter, and C11 runtime (test 38).
 - 2026-11-30: Added `spawn(|| ...)`, `Task<T>.join()`, and `Channel<T>` (`Channel.new`, `send`, `recv`) across typechecker, MIR, thread-safe `Arc<Mutex<...>>` interpreter, and POSIX `pthread.h` C11 runtime (test 37).
