@@ -37,6 +37,9 @@ fn main() {
         "update" => {
             cmd_update();
         }
+        "publish" => {
+            cmd_publish(&args[1..]);
+        }
         "clean" => {
             cmd_clean();
         }
@@ -145,9 +148,10 @@ Usage: indra <command> [args...]
 
 Commands:
   init <name>                  Create a new IND-RA project
-  add <name> <path|--git url>  Add a path or git dependency to indra.toml
+  add <name> <path|--git url>  Add a path, git, or registry (@ver) dependency
   fetch                        Fetch dependencies and update indra.lock
   update                       Re-fetch git dependencies and refresh indra.lock
+  publish [--registry dir]     Publish package to a local/shared registry index
   clean                        Remove .indra/ cache and a.out binary
   run [file.ind] [args...]     Run via MIR interpreter (defaults to indra.toml entry)
   build [file.ind] [-o out]    Compile to native binary via C11 + clang
@@ -437,10 +441,27 @@ fn default_project_entry() -> Option<String> {
 }
 
 fn cmd_add(args: &[String]) {
-    let Some(name) = args.first() else {
-        eprintln!("usage: indra add <name> <path> | indra add <name> --git <url> [--branch <b> | --tag <t> | --rev <r>]");
+    let Some(raw_name) = args.first() else {
+        eprintln!("usage: indra add <name>[@ver] | <name> <path> | <name> --git <url>");
         process::exit(2);
     };
+    if let Some((name, ver)) = raw_name.split_once('@') {
+        let reg = args
+            .windows(2)
+            .find(|w| w[0] == "--registry")
+            .map(|w| w[1].clone());
+        let spec = ind_syntax::manifest::DepSpec::Registry {
+            version: ver.to_string(),
+            registry: reg,
+        };
+        if let Err(e) = add_dependency_spec(std::path::Path::new("."), name, spec) {
+            eprintln!("indra: {e}");
+            process::exit(1);
+        }
+        println!("added registry dependency `{name}` ({ver})");
+        return;
+    }
+    let name = raw_name;
     if args.get(1).map(String::as_str) == Some("--git") {
         let Some(url) = args.get(2) else {
             eprintln!("usage: indra add <name> --git <url> [--branch <b> | --tag <t> | --rev <r>]");
@@ -536,6 +557,59 @@ fn cmd_update() {
     let _ = fs::remove_file(project_dir.join("indra.lock"));
     let _ = fs::remove_dir_all(project_dir.join(".indra").join("deps"));
     cmd_fetch();
+}
+
+fn cmd_publish(args: &[String]) {
+    let reg_arg = args
+        .windows(2)
+        .find(|w| w[0] == "--registry")
+        .map(|w| w[1].as_str());
+    match publish_package(std::path::Path::new("."), reg_arg) {
+        Ok((name, ver, idx_path)) => {
+            println!("published `{name}` {ver} -> {}", idx_path.display());
+        }
+        Err(e) => {
+            eprintln!("indra: {e}");
+            process::exit(1);
+        }
+    }
+}
+
+fn publish_package(
+    project_dir: &std::path::Path,
+    explicit_registry: Option<&str>,
+) -> Result<(String, String, std::path::PathBuf), String> {
+    let toml_path = project_dir.join("indra.toml");
+    let src = fs::read_to_string(&toml_path)
+        .map_err(|e| format!("failed to read `{}`: {e}", toml_path.display()))?;
+    let manifest = ind_syntax::Manifest::parse(&src)?;
+    if manifest.name.is_empty() {
+        return Err("indra.toml missing `[package] name`".to_string());
+    }
+    let _ = ind_syntax::manifest::SemVer::parse(&manifest.version)?;
+    let reg_dir = ind_syntax::manifest::resolve_registry_dir(explicit_registry)?;
+    fs::create_dir_all(&reg_dir)
+        .map_err(|e| format!("failed to create registry `{}`: {e}", reg_dir.display()))?;
+    let canon_proj = fs::canonicalize(project_dir)
+        .map_err(|e| format!("failed to canonicalize project dir: {e}"))?;
+    let index_path = reg_dir.join(format!("{}.toml", manifest.name));
+    let mut index = if index_path.is_file() {
+        let idx_src = fs::read_to_string(&index_path).unwrap_or_default();
+        ind_syntax::manifest::RegistryIndex::parse(&idx_src).unwrap_or_default()
+    } else {
+        ind_syntax::manifest::RegistryIndex::default()
+    };
+    index.releases.retain(|r| r.version != manifest.version);
+    index.releases.push(ind_syntax::manifest::RegistryRelease {
+        version: manifest.version.clone(),
+        path: Some(canon_proj.display().to_string()),
+        git: None,
+        tag: None,
+        rev: None,
+    });
+    fs::write(&index_path, index.to_toml())
+        .map_err(|e| format!("failed to write `{}`: {e}", index_path.display()))?;
+    Ok((manifest.name, manifest.version, index_path))
 }
 
 fn cmd_clean() {
@@ -795,6 +869,54 @@ mod tests {
             .expect("run native");
         assert!(native_out.status.success());
         assert_eq!(String::from_utf8_lossy(&native_out.stdout).trim(), "22");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn publish_and_install_from_registry() {
+        let root = std::env::temp_dir().join(format!("indra_reg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let reg_dir = root.join("registry");
+        let lib_dir = root.join("strutils");
+        let app_dir = root.join("app");
+
+        init_project(&lib_dir, "strutils").expect("init strutils");
+        fs::write(
+            lib_dir.join("src/lib.ind"),
+            "fn shout(s: String): String {\n    s.to_upper()\n}\n",
+        )
+        .expect("write lib.ind");
+        super::publish_package(&lib_dir, Some(&reg_dir.to_string_lossy())).expect("publish");
+
+        init_project(&app_dir, "app").expect("init app");
+        add_dependency_spec(
+            &app_dir,
+            "strutils",
+            ind_syntax::manifest::DepSpec::Registry {
+                version: "^0.1.0".to_string(),
+                registry: Some(reg_dir.to_string_lossy().to_string()),
+            },
+        )
+        .expect("add registry dep");
+        fs::write(
+            app_dir.join("src/main.ind"),
+            "import \"strutils\"\n\nfn main() {\n    print(shout(\"indra\"))\n}\n",
+        )
+        .expect("write app main.ind");
+
+        let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/indra");
+        let run_out = std::process::Command::new(&bin)
+            .arg("run")
+            .current_dir(&app_dir)
+            .output()
+            .expect("indra run");
+        assert!(
+            run_out.status.success(),
+            "indra run failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "INDRA");
 
         let _ = fs::remove_dir_all(&root);
     }

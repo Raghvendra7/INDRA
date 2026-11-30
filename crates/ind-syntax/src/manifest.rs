@@ -101,6 +101,10 @@ pub enum DepSpec {
         rev: Option<String>,
         version: Option<String>,
     },
+    Registry {
+        version: String,
+        registry: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,6 +231,15 @@ impl Manifest {
                         }
                         out.push_str(&format!("{k} = {{ {} }}\n", parts.join(", ")));
                     }
+                    DepSpec::Registry { version, registry } => {
+                        if let Some(reg) = registry {
+                            out.push_str(&format!(
+                                "{k} = {{ version = \"{version}\", registry = \"{reg}\" }}\n"
+                            ));
+                        } else {
+                            out.push_str(&format!("{k} = {{ version = \"{version}\" }}\n"));
+                        }
+                    }
                 }
             }
         }
@@ -257,6 +270,51 @@ impl Manifest {
             } else {
                 manifest_dir.join(rel)
             })),
+            DepSpec::Registry { version, registry } => {
+                let reg_dir = resolve_registry_dir(registry.as_deref())?;
+                let index_path = reg_dir.join(format!("{pkg}.toml"));
+                let src = fs::read_to_string(&index_path).map_err(|e| {
+                    format!(
+                        "package `{pkg}` not found in registry `{}`: {e}",
+                        reg_dir.display()
+                    )
+                })?;
+                let idx = RegistryIndex::parse(&src)?;
+                let req = VersionReq::parse(version)?;
+                let rel = idx
+                    .resolve(&req)
+                    .ok_or_else(|| format!("no release of `{pkg}` matches version `{version}`"))?;
+                if let Some(p) = &rel.path {
+                    let pb = PathBuf::from(p);
+                    return Ok(Some(if pb.is_absolute() {
+                        pb
+                    } else {
+                        reg_dir.join(pb)
+                    }));
+                }
+                if let Some(url) = &rel.git {
+                    let temp_spec = DepSpec::Git {
+                        url: url.clone(),
+                        branch: None,
+                        tag: rel.tag.clone(),
+                        rev: rel.rev.clone(),
+                        version: Some(rel.version.clone()),
+                    };
+                    let mut tmp_deps = BTreeMap::new();
+                    tmp_deps.insert(pkg.to_string(), temp_spec);
+                    let tmp_manifest = Manifest {
+                        name: self.name.clone(),
+                        version: self.version.clone(),
+                        entry: self.entry.clone(),
+                        dependencies: tmp_deps,
+                    };
+                    return tmp_manifest.ensure_dep_root(manifest_dir, pkg);
+                }
+                Err(format!(
+                    "registry entry for `{pkg}` {} has neither `path` nor `git`",
+                    rel.version
+                ))
+            }
             DepSpec::Git {
                 url,
                 branch,
@@ -450,6 +508,107 @@ impl Lockfile {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryRelease {
+    pub version: String,
+    pub path: Option<String>,
+    pub git: Option<String>,
+    pub tag: Option<String>,
+    pub rev: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RegistryIndex {
+    pub releases: Vec<RegistryRelease>,
+}
+
+impl RegistryIndex {
+    pub fn parse(src: &str) -> Result<Self, String> {
+        let mut releases = Vec::new();
+        let mut cur: Option<RegistryRelease> = None;
+        for raw in src.lines() {
+            let line = strip_comment(raw).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line == "[[release]]" {
+                if let Some(r) = cur.take() {
+                    releases.push(r);
+                }
+                cur = Some(RegistryRelease {
+                    version: String::new(),
+                    path: None,
+                    git: None,
+                    tag: None,
+                    rev: None,
+                });
+                continue;
+            }
+            if let (Some(r), Some((k, v))) = (cur.as_mut(), line.split_once('=')) {
+                if let Ok(q) = parse_quoted(v.trim(), 0) {
+                    match k.trim() {
+                        "version" => r.version = q,
+                        "path" => r.path = Some(q),
+                        "git" => r.git = Some(q),
+                        "tag" => r.tag = Some(q),
+                        "rev" => r.rev = Some(q),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(r) = cur.take() {
+            releases.push(r);
+        }
+        Ok(Self { releases })
+    }
+
+    pub fn to_toml(&self) -> String {
+        let mut out = String::from("# IND-RA package registry index\n");
+        for r in &self.releases {
+            out.push_str("\n[[release]]\n");
+            out.push_str(&format!("version = \"{}\"\n", r.version));
+            if let Some(p) = &r.path {
+                out.push_str(&format!("path = \"{p}\"\n"));
+            }
+            if let Some(g) = &r.git {
+                out.push_str(&format!("git = \"{g}\"\n"));
+            }
+            if let Some(t) = &r.tag {
+                out.push_str(&format!("tag = \"{t}\"\n"));
+            }
+            if let Some(rv) = &r.rev {
+                out.push_str(&format!("rev = \"{rv}\"\n"));
+            }
+        }
+        out
+    }
+
+    pub fn resolve(&self, req: &VersionReq) -> Option<&RegistryRelease> {
+        self.releases
+            .iter()
+            .filter_map(|r| SemVer::parse(&r.version).ok().map(|v| (v, r)))
+            .filter(|(v, _)| req.matches(v))
+            .max_by(|(va, _), (vb, _)| va.cmp(vb))
+            .map(|(_, r)| r)
+    }
+}
+
+pub fn resolve_registry_dir(explicit: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        return Ok(PathBuf::from(p));
+    }
+    if let Ok(env_p) = std::env::var("INDRA_REGISTRY") {
+        if !env_p.trim().is_empty() {
+            return Ok(PathBuf::from(env_p));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return Ok(PathBuf::from(home).join(".indra").join("registry"));
+    }
+    Err("no registry configured (set INDRA_REGISTRY or pass --registry)".to_string())
+}
+
 fn validate_dep_version(dep_root: &Path, pkg: &str, req_str: &str) -> Result<(), String> {
     let req = VersionReq::parse(req_str)?;
     let toml_path = dep_root.join("indra.toml");
@@ -514,7 +673,14 @@ fn parse_quoted(val: &str, line_no: usize) -> Result<String, String> {
 
 fn parse_dep_value(val: &str, line_no: usize) -> Result<DepSpec, String> {
     if val.starts_with('"') {
-        return Ok(DepSpec::Path(PathBuf::from(parse_quoted(val, line_no)?)));
+        let q = parse_quoted(val, line_no)?;
+        if q.starts_with('^') || q.starts_with('~') || q.starts_with(">=") || q == "*" {
+            return Ok(DepSpec::Registry {
+                version: q,
+                registry: None,
+            });
+        }
+        return Ok(DepSpec::Path(PathBuf::from(q)));
     }
     if val.starts_with('{') && val.ends_with('}') {
         let inner = val[1..val.len() - 1].trim();
@@ -524,6 +690,7 @@ fn parse_dep_value(val: &str, line_no: usize) -> Result<DepSpec, String> {
         let mut tag: Option<String> = None;
         let mut rev: Option<String> = None;
         let mut version: Option<String> = None;
+        let mut registry: Option<String> = None;
         for part in inner.split(',') {
             let part = part.trim();
             if part.is_empty() {
@@ -540,6 +707,7 @@ fn parse_dep_value(val: &str, line_no: usize) -> Result<DepSpec, String> {
                 "tag" => tag = Some(q),
                 "rev" => rev = Some(q),
                 "version" => version = Some(q),
+                "registry" => registry = Some(q),
                 _ => {}
             }
         }
@@ -553,6 +721,12 @@ fn parse_dep_value(val: &str, line_no: usize) -> Result<DepSpec, String> {
                 tag,
                 rev,
                 version,
+            });
+        }
+        if let Some(ver) = version {
+            return Ok(DepSpec::Registry {
+                version: ver,
+                registry,
             });
         }
     }
