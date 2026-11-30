@@ -1,6 +1,7 @@
 //! `indra` command line entry point.
 
 mod lsp;
+mod repl;
 
 use std::env;
 use std::fs;
@@ -9,7 +10,7 @@ use std::process::{self, Command};
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: indra <init|add|fetch|run|check|build|fmt|test|doc|lsp> [args...]");
+        eprintln!("usage: indra <init|add|fetch|run|check|build|fmt|test|doc|repl|lsp> [args...]");
         process::exit(2);
     }
 
@@ -99,6 +100,7 @@ fn main() {
                 process::exit(2);
             }
         }
+        "repl" => repl::run_stdio(),
         "lsp" => lsp::run_stdio(),
         "test" => {
             if let Some(path) = args.get(1) {
