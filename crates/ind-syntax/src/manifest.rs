@@ -1,15 +1,27 @@
-//! Minimal `indra.toml` manifest parser and writer for package metadata and path dependencies.
+//! `indra.toml` manifest and `indra.lock` parser/writer for path and git dependencies.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepSpec {
+    Path(PathBuf),
+    Git {
+        url: String,
+        branch: Option<String>,
+        tag: Option<String>,
+        rev: Option<String>,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub name: String,
     pub version: String,
     pub entry: String,
-    pub dependencies: BTreeMap<String, PathBuf>,
+    pub dependencies: BTreeMap<String, DepSpec>,
 }
 
 impl Manifest {
@@ -78,8 +90,8 @@ impl Manifest {
                     _ => {}
                 },
                 Section::Dependencies => {
-                    let dep_path = parse_dep_value(val, line_no)?;
-                    dependencies.insert(key.to_string(), PathBuf::from(dep_path));
+                    let spec = parse_dep_value(val, line_no)?;
+                    dependencies.insert(key.to_string(), spec);
                 }
                 Section::None => {}
             }
@@ -101,23 +113,141 @@ impl Manifest {
         out.push_str(&format!("entry = \"{}\"\n", self.entry));
         if !self.dependencies.is_empty() {
             out.push_str("\n[dependencies]\n");
-            for (k, v) in &self.dependencies {
-                out.push_str(&format!("{k} = {{ path = \"{}\" }}\n", v.display()));
+            for (k, spec) in &self.dependencies {
+                match spec {
+                    DepSpec::Path(p) => {
+                        out.push_str(&format!("{k} = {{ path = \"{}\" }}\n", p.display()));
+                    }
+                    DepSpec::Git {
+                        url,
+                        branch,
+                        tag,
+                        rev,
+                    } => {
+                        let mut parts = vec![format!("git = \"{url}\"")];
+                        if let Some(b) = branch {
+                            parts.push(format!("branch = \"{b}\""));
+                        }
+                        if let Some(t) = tag {
+                            parts.push(format!("tag = \"{t}\""));
+                        }
+                        if let Some(r) = rev {
+                            parts.push(format!("rev = \"{r}\""));
+                        }
+                        out.push_str(&format!("{k} = {{ {} }}\n", parts.join(", ")));
+                    }
+                }
             }
         }
         out
     }
 
-    pub fn resolve_import(&self, manifest_dir: &Path, spec: &str) -> Option<PathBuf> {
+    pub fn fetch_all(&self, manifest_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+        let mut results = Vec::new();
+        for name in self.dependencies.keys() {
+            if let Some(root) = self.ensure_dep_root(manifest_dir, name)? {
+                results.push((name.clone(), root));
+            }
+        }
+        Ok(results)
+    }
+
+    pub fn ensure_dep_root(
+        &self,
+        manifest_dir: &Path,
+        pkg: &str,
+    ) -> Result<Option<PathBuf>, String> {
+        let Some(spec) = self.dependencies.get(pkg) else {
+            return Ok(None);
+        };
+        match spec {
+            DepSpec::Path(rel) => Ok(Some(if rel.is_absolute() {
+                rel.clone()
+            } else {
+                manifest_dir.join(rel)
+            })),
+            DepSpec::Git {
+                url,
+                branch,
+                tag,
+                rev,
+            } => {
+                let deps_dir = manifest_dir.join(".indra").join("deps");
+                let target = deps_dir.join(pkg);
+                let lock_path = manifest_dir.join("indra.lock");
+                let mut lock = Lockfile::load(&lock_path);
+                let pinned_rev = rev
+                    .clone()
+                    .or_else(|| lock.get_rev(pkg).map(str::to_string));
+
+                if !target.exists() {
+                    fs::create_dir_all(&deps_dir)
+                        .map_err(|e| format!("failed to create `{}`: {e}", deps_dir.display()))?;
+                    let mut cmd = Command::new("git");
+                    cmd.arg("clone").arg("--quiet");
+                    if pinned_rev.is_none() {
+                        if let Some(b) = branch {
+                            cmd.arg("--branch").arg(b);
+                        } else if let Some(t) = tag {
+                            cmd.arg("--branch").arg(t);
+                        }
+                    }
+                    cmd.arg(url).arg(&target);
+                    let out = cmd
+                        .output()
+                        .map_err(|e| format!("failed to run git clone for `{pkg}`: {e}"))?;
+                    if !out.status.success() {
+                        return Err(format!(
+                            "git clone failed for `{pkg}`: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ));
+                    }
+                    if let Some(r) = &pinned_rev {
+                        let co = Command::new("git")
+                            .arg("-C")
+                            .arg(&target)
+                            .arg("checkout")
+                            .arg("--quiet")
+                            .arg(r)
+                            .output()
+                            .map_err(|e| format!("failed to checkout `{r}` for `{pkg}`: {e}"))?;
+                        if !co.status.success() {
+                            return Err(format!(
+                                "git checkout `{r}` failed for `{pkg}`: {}",
+                                String::from_utf8_lossy(&co.stderr).trim()
+                            ));
+                        }
+                    }
+                }
+
+                if let Some(head_rev) = git_head_rev(&target) {
+                    if lock.get_rev(pkg) != Some(head_rev.as_str()) {
+                        lock.packages.insert(
+                            pkg.to_string(),
+                            LockedPkg {
+                                source: format!("git+{url}"),
+                                rev: head_rev,
+                            },
+                        );
+                        let _ = lock.save(&lock_path);
+                    }
+                }
+                Ok(Some(target))
+            }
+        }
+    }
+
+    pub fn resolve_import(
+        &self,
+        manifest_dir: &Path,
+        spec: &str,
+    ) -> Result<Option<PathBuf>, String> {
         let (pkg, sub) = match spec.split_once('/') {
             Some((p, s)) => (p, Some(s)),
             None => (spec, None),
         };
-        let rel = self.dependencies.get(pkg)?;
-        let dep_root = if rel.is_absolute() {
-            rel.clone()
-        } else {
-            manifest_dir.join(rel)
+        let Some(dep_root) = self.ensure_dep_root(manifest_dir, pkg)? else {
+            return Ok(None);
         };
         if let Some(sub_path) = sub {
             let file_name = if sub_path.ends_with(".ind") {
@@ -127,23 +257,116 @@ impl Manifest {
             };
             let in_src = dep_root.join("src").join(&file_name);
             if in_src.is_file() {
-                return Some(in_src);
+                return Ok(Some(in_src));
             }
-            return Some(dep_root.join(file_name));
+            return Ok(Some(dep_root.join(file_name)));
         }
         let lib_ind = dep_root.join("src/lib.ind");
         if lib_ind.is_file() {
-            return Some(lib_ind);
+            return Ok(Some(lib_ind));
         }
         let dep_toml = dep_root.join("indra.toml");
         if dep_toml.is_file() {
             if let Ok(src) = fs::read_to_string(&dep_toml) {
                 if let Ok(dep_manifest) = Manifest::parse(&src) {
-                    return Some(dep_root.join(dep_manifest.entry));
+                    return Ok(Some(dep_root.join(dep_manifest.entry)));
                 }
             }
         }
-        Some(dep_root.join("src/main.ind"))
+        Ok(Some(dep_root.join("src/main.ind")))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedPkg {
+    pub source: String,
+    pub rev: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Lockfile {
+    pub packages: BTreeMap<String, LockedPkg>,
+}
+
+impl Lockfile {
+    pub fn load(path: &Path) -> Self {
+        let Ok(src) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut packages = BTreeMap::new();
+        let mut cur_name: Option<String> = None;
+        let mut cur_source = String::new();
+        let mut cur_rev = String::new();
+        let flush = |packages: &mut BTreeMap<String, LockedPkg>,
+                     name: &mut Option<String>,
+                     source: &mut String,
+                     rev: &mut String| {
+            if let Some(n) = name.take() {
+                if !rev.is_empty() {
+                    packages.insert(
+                        n,
+                        LockedPkg {
+                            source: std::mem::take(source),
+                            rev: std::mem::take(rev),
+                        },
+                    );
+                }
+            }
+            source.clear();
+            rev.clear();
+        };
+        for raw in src.lines() {
+            let line = strip_comment(raw).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line == "[[package]]" {
+                flush(&mut packages, &mut cur_name, &mut cur_source, &mut cur_rev);
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                if let Ok(q) = parse_quoted(v.trim(), 0) {
+                    match k.trim() {
+                        "name" => cur_name = Some(q),
+                        "source" => cur_source = q,
+                        "rev" => cur_rev = q,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        flush(&mut packages, &mut cur_name, &mut cur_source, &mut cur_rev);
+        Self { packages }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let mut out = String::from("# Auto-generated by indra. Do not edit manually.\n");
+        for (name, pkg) in &self.packages {
+            out.push_str("\n[[package]]\n");
+            out.push_str(&format!("name = \"{name}\"\n"));
+            out.push_str(&format!("source = \"{}\"\n", pkg.source));
+            out.push_str(&format!("rev = \"{}\"\n", pkg.rev));
+        }
+        fs::write(path, out).map_err(|e| format!("failed to write `{}`: {e}", path.display()))
+    }
+
+    pub fn get_rev(&self, name: &str) -> Option<&str> {
+        self.packages.get(name).map(|p| p.rev.as_str())
+    }
+}
+
+fn git_head_rev(repo_dir: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .arg("rev-parse")
+        .arg("HEAD")
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        None
     }
 }
 
@@ -174,29 +397,55 @@ fn parse_quoted(val: &str, line_no: usize) -> Result<String, String> {
     }
 }
 
-fn parse_dep_value(val: &str, line_no: usize) -> Result<String, String> {
+fn parse_dep_value(val: &str, line_no: usize) -> Result<DepSpec, String> {
     if val.starts_with('"') {
-        return parse_quoted(val, line_no);
+        return Ok(DepSpec::Path(PathBuf::from(parse_quoted(val, line_no)?)));
     }
     if val.starts_with('{') && val.ends_with('}') {
         let inner = val[1..val.len() - 1].trim();
+        let mut path: Option<String> = None;
+        let mut git: Option<String> = None;
+        let mut branch: Option<String> = None;
+        let mut tag: Option<String> = None;
+        let mut rev: Option<String> = None;
         for part in inner.split(',') {
             let part = part.trim();
-            if let Some((k, v)) = part.split_once('=') {
-                if k.trim() == "path" {
-                    return parse_quoted(v.trim(), line_no);
-                }
+            if part.is_empty() {
+                continue;
             }
+            let Some((k, v)) = part.split_once('=') else {
+                return Err(format!("indra.toml:{line_no}: invalid dependency table"));
+            };
+            let q = parse_quoted(v.trim(), line_no)?;
+            match k.trim() {
+                "path" => path = Some(q),
+                "git" => git = Some(q),
+                "branch" => branch = Some(q),
+                "tag" => tag = Some(q),
+                "rev" => rev = Some(q),
+                _ => {}
+            }
+        }
+        if let Some(p) = path {
+            return Ok(DepSpec::Path(PathBuf::from(p)));
+        }
+        if let Some(url) = git {
+            return Ok(DepSpec::Git {
+                url,
+                branch,
+                tag,
+                rev,
+            });
         }
     }
     Err(format!(
-        "indra.toml:{line_no}: expected `\"path\"` or `{{ path = \"...\" }}`"
+        "indra.toml:{line_no}: expected `\"path\"`, `{{ path = \"...\" }}`, or `{{ git = \"...\" }}`"
     ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Manifest;
+    use super::{DepSpec, Manifest};
     use std::path::PathBuf;
 
     #[test]
@@ -210,15 +459,28 @@ entry = "src/app.ind"
 [dependencies]
 math = { path = "../math" }
 utils = "../utils"
+net = { git = "https://example.com/net.git", tag = "v0.1.0" }
 "#;
         let m = Manifest::parse(src).expect("parse manifest");
         assert_eq!(m.name, "app");
         assert_eq!(m.version, "0.2.0");
         assert_eq!(m.entry, "src/app.ind");
-        assert_eq!(m.dependencies.get("math"), Some(&PathBuf::from("../math")));
+        assert_eq!(
+            m.dependencies.get("math"),
+            Some(&DepSpec::Path(PathBuf::from("../math")))
+        );
         assert_eq!(
             m.dependencies.get("utils"),
-            Some(&PathBuf::from("../utils"))
+            Some(&DepSpec::Path(PathBuf::from("../utils")))
+        );
+        assert_eq!(
+            m.dependencies.get("net"),
+            Some(&DepSpec::Git {
+                url: "https://example.com/net.git".to_string(),
+                branch: None,
+                tag: Some("v0.1.0".to_string()),
+                rev: None,
+            })
         );
     }
 }

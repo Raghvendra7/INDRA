@@ -55,7 +55,12 @@ fn load_recursive(
     for item in prog.items {
         match item {
             ast::Item::Import(imp) => {
-                let target = resolve_import_path(parent, manifest_ctx.as_ref(), &imp.path);
+                let target = resolve_import_path(parent, manifest_ctx.as_ref(), &imp.path)
+                    .map_err(|msg| LoadError {
+                        file: path.display().to_string(),
+                        message: msg,
+                        span: Some(imp.span),
+                    })?;
                 load_recursive(&target, visited, out_items)?;
             }
             other => out_items.push(other),
@@ -68,21 +73,21 @@ fn resolve_import_path(
     parent: &std::path::Path,
     manifest_ctx: Option<&(std::path::PathBuf, Manifest)>,
     spec: &str,
-) -> std::path::PathBuf {
+) -> Result<std::path::PathBuf, String> {
     let is_explicit_rel =
         spec.starts_with("./") || spec.starts_with("../") || spec.ends_with(".ind");
     if !is_explicit_rel {
         if let Some((manifest_dir, manifest)) = manifest_ctx {
-            if let Some(resolved) = manifest.resolve_import(manifest_dir, spec) {
-                return resolved;
+            if let Some(resolved) = manifest.resolve_import(manifest_dir, spec)? {
+                return Ok(resolved);
             }
         }
         let with_ext = parent.join(format!("{spec}.ind"));
         if with_ext.is_file() {
-            return with_ext;
+            return Ok(with_ext);
         }
     }
-    parent.join(spec)
+    Ok(parent.join(spec))
 }
 
 #[cfg(test)]

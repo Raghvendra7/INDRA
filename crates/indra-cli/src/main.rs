@@ -9,7 +9,7 @@ use std::process::{self, Command};
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: indra <init|add|run|check|build|fmt|test|doc|lsp> [args...]");
+        eprintln!("usage: indra <init|add|fetch|run|check|build|fmt|test|doc|lsp> [args...]");
         process::exit(2);
     }
 
@@ -22,11 +22,10 @@ fn main() {
             cmd_init(name);
         }
         "add" => {
-            let (Some(name), Some(dep_path)) = (args.get(1), args.get(2)) else {
-                eprintln!("usage: indra add <name> <path>");
-                process::exit(2);
-            };
-            cmd_add(name, dep_path);
+            cmd_add(&args[1..]);
+        }
+        "fetch" => {
+            cmd_fetch();
         }
         "run" => {
             if let Some(path) = args.get(1) {
@@ -337,7 +336,58 @@ fn default_project_entry() -> Option<String> {
     None
 }
 
-fn cmd_add(name: &str, dep_path: &str) {
+fn cmd_add(args: &[String]) {
+    let Some(name) = args.first() else {
+        eprintln!("usage: indra add <name> <path> | indra add <name> --git <url> [--branch <b> | --tag <t> | --rev <r>]");
+        process::exit(2);
+    };
+    if args.get(1).map(String::as_str) == Some("--git") {
+        let Some(url) = args.get(2) else {
+            eprintln!("usage: indra add <name> --git <url> [--branch <b> | --tag <t> | --rev <r>]");
+            process::exit(2);
+        };
+        let mut branch = None;
+        let mut tag = None;
+        let mut rev = None;
+        let mut i = 3;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--branch" => {
+                    i += 1;
+                    branch = args.get(i).cloned();
+                }
+                "--tag" => {
+                    i += 1;
+                    tag = args.get(i).cloned();
+                }
+                "--rev" => {
+                    i += 1;
+                    rev = args.get(i).cloned();
+                }
+                other => {
+                    eprintln!("indra add: unknown option `{other}`");
+                    process::exit(2);
+                }
+            }
+            i += 1;
+        }
+        let spec = ind_syntax::manifest::DepSpec::Git {
+            url: url.clone(),
+            branch,
+            tag,
+            rev,
+        };
+        if let Err(e) = add_dependency_spec(std::path::Path::new("."), name, spec) {
+            eprintln!("indra: {e}");
+            process::exit(1);
+        }
+        println!("added git dependency `{name}` -> `{url}`");
+        return;
+    }
+    let Some(dep_path) = args.get(1) else {
+        eprintln!("usage: indra add <name> <path>");
+        process::exit(2);
+    };
     if let Err(e) = add_dependency(std::path::Path::new("."), name, dep_path) {
         eprintln!("indra: {e}");
         process::exit(1);
@@ -345,11 +395,37 @@ fn cmd_add(name: &str, dep_path: &str) {
     println!("added dependency `{name}` -> `{dep_path}`");
 }
 
-fn add_dependency(project_dir: &std::path::Path, name: &str, dep_path: &str) -> Result<(), String> {
+fn cmd_fetch() {
+    let project_dir = std::path::Path::new(".");
     let toml_path = project_dir.join("indra.toml");
-    let src = fs::read_to_string(&toml_path)
-        .map_err(|e| format!("failed to read `{}`: {e}", toml_path.display()))?;
-    let mut manifest = ind_syntax::Manifest::parse(&src)?;
+    let src = match fs::read_to_string(&toml_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("indra: failed to read `indra.toml`: {e}");
+            process::exit(1);
+        }
+    };
+    let manifest = match ind_syntax::Manifest::parse(&src) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("indra: {e}");
+            process::exit(1);
+        }
+    };
+    match manifest.fetch_all(project_dir) {
+        Ok(deps) => {
+            for (name, root) in deps {
+                println!("fetched `{name}` -> {}", root.display());
+            }
+        }
+        Err(e) => {
+            eprintln!("indra: {e}");
+            process::exit(1);
+        }
+    }
+}
+
+fn add_dependency(project_dir: &std::path::Path, name: &str, dep_path: &str) -> Result<(), String> {
     let resolved = if std::path::Path::new(dep_path).is_absolute() {
         std::path::PathBuf::from(dep_path)
     } else {
@@ -358,9 +434,23 @@ fn add_dependency(project_dir: &std::path::Path, name: &str, dep_path: &str) -> 
     if !resolved.exists() {
         return Err(format!("dependency path `{dep_path}` does not exist"));
     }
-    manifest
-        .dependencies
-        .insert(name.to_string(), std::path::PathBuf::from(dep_path));
+    add_dependency_spec(
+        project_dir,
+        name,
+        ind_syntax::manifest::DepSpec::Path(std::path::PathBuf::from(dep_path)),
+    )
+}
+
+fn add_dependency_spec(
+    project_dir: &std::path::Path,
+    name: &str,
+    spec: ind_syntax::manifest::DepSpec,
+) -> Result<(), String> {
+    let toml_path = project_dir.join("indra.toml");
+    let src = fs::read_to_string(&toml_path)
+        .map_err(|e| format!("failed to read `{}`: {e}", toml_path.display()))?;
+    let mut manifest = ind_syntax::Manifest::parse(&src)?;
+    manifest.dependencies.insert(name.to_string(), spec);
     fs::write(&toml_path, manifest.to_toml())
         .map_err(|e| format!("failed to write `{}`: {e}", toml_path.display()))?;
     Ok(())
@@ -391,7 +481,7 @@ fn init_project(root: &std::path::Path, name: &str) -> Result<(), String> {
     fs::write(src_dir.join("main.ind"), main_ind)
         .map_err(|e| format!("failed to write src/main.ind: {e}"))?;
 
-    fs::write(root.join(".gitignore"), "a.out\ntarget/\n")
+    fs::write(root.join(".gitignore"), "a.out\ntarget/\n.indra/\n")
         .map_err(|e| format!("failed to write .gitignore: {e}"))?;
     Ok(())
 }
@@ -438,8 +528,88 @@ fn parse_source(path: &str, src: &str) -> ind_syntax::Program {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_dependency, init_project};
+    use super::{add_dependency, add_dependency_spec, init_project};
     use std::fs;
+
+    #[test]
+    fn git_dependencies_fetch_lock_and_run() {
+        let root = std::env::temp_dir().join(format!("indra_git_pkg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let remote_src = root.join("remote_src");
+        let app_dir = root.join("app");
+
+        init_project(&remote_src, "greeter").expect("init greeter");
+        fs::write(
+            remote_src.join("src/lib.ind"),
+            "fn hello_pkg(who: String): String {\n    \"hi, {who}!\"\n}\n",
+        )
+        .expect("write lib.ind");
+        let git_init = std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&remote_src)
+            .output()
+            .expect("git init");
+        assert!(git_init.status.success());
+        let git_add = std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(&remote_src)
+            .output()
+            .expect("git add");
+        assert!(git_add.status.success());
+        let git_commit = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ])
+            .current_dir(&remote_src)
+            .output()
+            .expect("git commit");
+        assert!(git_commit.status.success());
+
+        init_project(&app_dir, "app").expect("init app");
+        add_dependency_spec(
+            &app_dir,
+            "greeter",
+            ind_syntax::manifest::DepSpec::Git {
+                url: remote_src.display().to_string(),
+                branch: None,
+                tag: None,
+                rev: None,
+            },
+        )
+        .expect("add git dep");
+        fs::write(
+            app_dir.join("src/main.ind"),
+            "import \"greeter\"\n\nfn main() {\n    print(hello_pkg(\"IND-RA\"))\n}\n",
+        )
+        .expect("write app main.ind");
+
+        let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/indra");
+        let run_out = std::process::Command::new(&bin)
+            .arg("run")
+            .current_dir(&app_dir)
+            .output()
+            .expect("indra run");
+        assert!(
+            run_out.status.success(),
+            "indra run failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run_out.stdout).trim(),
+            "hi, IND-RA!"
+        );
+        assert!(app_dir.join("indra.lock").is_file());
+        let lock = ind_syntax::manifest::Lockfile::load(&app_dir.join("indra.lock"));
+        assert!(lock.get_rev("greeter").is_some());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn package_dependencies_resolve_in_run_and_build() {
