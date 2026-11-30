@@ -3,19 +3,20 @@
 ## Summary
 All Core 0 (Levels 0-7) + M3 + M4 + M5 stdlib/DX milestones complete and merged into `main`!
 - Conformance + diagnostics: 21/21 passing (`indra run` via MIR interpreter + `indra check --format=json` covering E0001, E0002, E0004, E0005).
-- Native C11 backend (`--mode build`): 17/17 conformance + all 25 proposed tests (`18`–`42`) passing with refcounted `IndStr`/`IndList`/`IndMap`/`IndClosure`/`IndTask`/`IndChan` and checked `i64` arithmetic.
-- Stdlib v0 (`spec/03-stdlib-v0.md` DRAFT) & M5–M10 builtins: `args`, `read_stdin`, `read_file`, `write_file`, `file_exists`, `list_dir`, `exec`, `exit`, `now_ms`, `sleep_ms`, `abs`, `min`, `max`, `env_var`, `json_get`, `parse_int`, `Map<K, V>`, `Set<T>`, `Option` combinators (`is_some`, `is_none`, `unwrap_or`, `map`, `and_then`), `Result` combinators (`is_ok`, `is_err`, `unwrap_or`, `map`, `and_then`), `Task<T>` (`spawn`, `.join()`), `Channel<T>` (`channel_new`/`Channel.new`, `.send()`, `.recv()`), `List.map`/`filter`/`fold`/`any`/`all`/`find`/`join`, `String.lines`/`contains`/`trim`/`split`/`starts_with`/`ends_with`/`replace`/`to_upper`/`to_lower`/`chars`/`substring` + `examples/log_filter.ind`.
+- Native C11 backend (`--mode build`): 17/17 conformance + all 26 proposed tests (`18`–`43`) passing with refcounted `IndStr`/`IndList`/`IndMap`/`IndClosure`/`IndTask`/`IndChan` and checked `i64` arithmetic.
+- Stdlib v0 (`spec/03-stdlib-v0.md` DRAFT) & M5–M11 builtins: `args`, `read_stdin`, `read_file`, `write_file`, `file_exists`, `list_dir`, `exec`, `exit`, `now_ms`, `sleep_ms`, `abs`, `min`, `max`, `parse_int`, `parse_float`, `int_to_float`, `float_to_int`, `env_var`, `json_get`, `Map<K, V>`, `Set<T>`, `Option` combinators (`is_some`, `is_none`, `unwrap_or`, `map`, `and_then`), `Result` combinators (`is_ok`, `is_err`, `unwrap_or`, `map`, `and_then`), `Task<T>` (`spawn`, `.join()`), `Channel<T>` (`channel_new`/`Channel.new`, `.send()`, `.recv()`), `List.map`/`filter`/`fold`/`any`/`all`/`find`/`join`/`reverse`/`sort`/`slice`, `String.lines`/`contains`/`trim`/`split`/`starts_with`/`ends_with`/`replace`/`to_upper`/`to_lower`/`chars`/`substring` + `examples/log_filter.ind` & `examples/task_runner.ind`.
 - Tooling & DX: `indra fmt`, `indra test` (`#[test]` + `assert`), `indra init`, `indra add` (path + `--git`), `indra fetch` (`indra.toml` + `indra.lock`), `indra doc` (`///` + `//@`), `indra repl`, `indra lsp` (diagnostics, formatting, go-to-definition), `indra --help` / `--version`.
 - Language features: `|>` pipe operator, `defer`, multi-file & package `import`, `Float` ops, generic `struct`/`enum`/`fn`, `impl` methods, named/default args, multi-line `"""..."""` strings, `trait` + `impl Trait for Type`, struct destructuring `let`, `match` guards (`if cond =>`), first-class closures with captures (`fn(T): R`, `|x: T| expr`, `|| expr`), and concurrency (`spawn`, `Task<T>`, `Channel<T>`).
 
 ## Current level / pass count
-- Level: 7 + M3–M10 (`now_ms`, `sleep_ms`, `abs`/`min`/`max`, `String.chars`/`substring`, `indra --help`/`--version`)
-- Conformance: 21/21 (run + diagnostics), 17/17 (native C11 build), 25/25 proposed tests (`18`–`42` in both run and build modes)
+- Level: 7 + M3–M11 (`parse_float`, `int_to_float`/`float_to_int`, `List.reverse`/`sort`/`slice`, `examples/task_runner.ind`)
+- Conformance: 21/21 (run + diagnostics), 17/17 (native C11 build), 26/26 proposed tests (`18`–`43` in both run and build modes)
 
 ## Next step
-M11+ next options: Cranelift/LLVM native backend, `indra.toml` remote registry/semver, or TCP/HTTP networking stdlib.
+M12+ next options: Cranelift/LLVM native backend, `indra.toml` remote registry/semver, or TCP/HTTP networking stdlib.
 
 ## Log
+- 2026-11-30: Added `parse_float`, `int_to_float`, `float_to_int`, `List.reverse`/`sort`/`slice` (test 43), and `examples/task_runner.ind`.
 - 2026-11-30: Added `now_ms`, `sleep_ms`, `abs`/`min`/`max`, `String.chars`/`substring` (test 42), and `indra --help`/`--version`.
 - 2026-11-30: Added `file_exists`, `list_dir`, `exec`, and `exit` across typechecker, MIR, interpreter, and C11 runtime (test 41).
 - 2026-11-30: Added `List.any`/`all`/`find`/`join` and `String.to_upper`/`to_lower` across typechecker, MIR, interpreter, and C11 runtime (test 40).

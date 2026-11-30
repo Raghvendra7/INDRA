@@ -1,0 +1,33 @@
+// Concurrent task runner & summary showcase in IND-RA.
+
+fn classify_ms(ms: Int): String {
+    match ms {
+        x if x < 5 => "fast",
+        x if x < 20 => "normal",
+        _ => "slow",
+    }
+}
+
+fn main() {
+    let ch: Channel<String> = Channel.new()
+    let t1 = spawn(|| {
+        sleep_ms(2)
+        ch.send("build:ok")
+        2
+    })
+    let t2 = spawn(|| {
+        sleep_ms(3)
+        ch.send("lint:ok")
+        3
+    })
+
+    let mut msgs: List<String> = []
+    msgs.push(ch.recv())
+    msgs.push(ch.recv())
+    let total_ms = t1.join() + t2.join()
+
+    let sorted = msgs.sort()
+    let summary = sorted.join(", ")
+    print("tasks: {summary}")
+    print("status: {classify_ms(total_ms)}")
+}
