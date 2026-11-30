@@ -616,6 +616,31 @@ impl<'a> MirCodegen<'a> {
                         let _ = writeln!(out, "    {{ int64_t _ok = 0; IndStr _err = NULL; if (ind_parse_int({s}, &_ok, &_err)) {{ {lname}.tag = 0; {lname}.ok = _ok; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
                     }
                 }
+                "file_exists" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let p = emit_op(&args[0]);
+                        let _ = writeln!(out, "    {lname} = ind_file_exists({p});");
+                    }
+                }
+                "list_dir" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let p = emit_op(&args[0]);
+                        let _ = writeln!(out, "    {{ IndStr _err = NULL; IndList _ok = ind_list_dir({p}, &_err); if (_ok) {{ {lname}.tag = 0; {lname}.ok = _ok; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
+                    }
+                }
+                "exec" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let c = emit_op(&args[0]);
+                        let _ = writeln!(out, "    {{ IndStr _err = NULL; IndStr _ok = ind_exec({c}, &_err); if (_ok) {{ {lname}.tag = 0; {lname}.ok = _ok; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
+                    }
+                }
+                "exit" => {
+                    let c = emit_op(&args[0]);
+                    let _ = writeln!(out, "    exit((int)({c}));");
+                }
                 _ => {
                     let arg_strs: Vec<String> = args.iter().map(emit_op).collect();
                     let call = format!("{}({})", c_fn_name(callee), arg_strs.join(", "));
@@ -961,8 +986,11 @@ fn emit_op(op: &Operand) -> String {
 }
 
 const RC_RUNTIME: &str = r#"
+#define _POSIX_C_SOURCE 200809L
 #include <ctype.h>
+#include <dirent.h>
 #include <pthread.h>
+#include <sys/stat.h>
 
 static IndStr ind_str_upper(IndStr s) {
     char* buf = (char*)malloc(s->len + 1);
@@ -1006,6 +1034,59 @@ static IndStr ind_list_join(IndList l, IndStr sep) {
     }
     buf[pos] = '\0';
     IndStr res = ind_str_slice(buf, pos);
+    free(buf);
+    return res;
+}
+
+static bool ind_file_exists(IndStr p) {
+    struct stat st;
+    return stat(p->data, &st) == 0;
+}
+
+static IndList ind_list_dir(IndStr p, IndStr* out_err) {
+    DIR* d = opendir(p->data);
+    if (!d) {
+        *out_err = ind_str_lit("failed to open directory");
+        return NULL;
+    }
+    IndList l = ind_list_new(sizeof(IndStr));
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        IndStr s = ind_str_lit(ent->d_name);
+        ind_list_push(l, &s);
+    }
+    closedir(d);
+    return l;
+}
+
+static IndStr ind_exec(IndStr cmd, IndStr* out_err) {
+    FILE* fp = popen(cmd->data, "r");
+    if (!fp) {
+        *out_err = ind_str_lit("popen failed");
+        return NULL;
+    }
+    size_t cap = 1024;
+    size_t len = 0;
+    char* buf = (char*)malloc(cap);
+    if (!buf) ind_panic("out of memory");
+    for (;;) {
+        if (len + 512 >= cap) {
+            cap *= 2;
+            buf = (char*)realloc(buf, cap);
+            if (!buf) ind_panic("out of memory");
+        }
+        size_t n = fread(buf + len, 1, 512, fp);
+        len += n;
+        if (n < 512) break;
+    }
+    int rc = pclose(fp);
+    if (rc != 0) {
+        free(buf);
+        *out_err = ind_str_lit("command failed");
+        return NULL;
+    }
+    IndStr res = ind_str_slice(buf, len);
     free(buf);
     return res;
 }

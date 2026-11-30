@@ -1656,6 +1656,50 @@ impl<'a> FnLowerer<'a> {
                     });
                     Ok((Operand::Copy(id), ty))
                 }
+                "file_exists" => {
+                    let (p_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                    let id = self.alloc_local(None, Type::Bool);
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "file_exists".to_string(),
+                        args: vec![p_op],
+                    });
+                    Ok((Operand::Copy(id), Type::Bool))
+                }
+                "list_dir" => {
+                    let (p_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                    let res_ty = Type::Result(
+                        Box::new(Type::List(Box::new(Type::String))),
+                        Box::new(Type::String),
+                    );
+                    let id = self.alloc_local(None, res_ty.clone());
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "list_dir".to_string(),
+                        args: vec![p_op],
+                    });
+                    Ok((Operand::Copy(id), res_ty))
+                }
+                "exec" => {
+                    let (c_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                    let res_ty = Type::Result(Box::new(Type::String), Box::new(Type::String));
+                    let id = self.alloc_local(None, res_ty.clone());
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "exec".to_string(),
+                        args: vec![c_op],
+                    });
+                    Ok((Operand::Copy(id), res_ty))
+                }
+                "exit" => {
+                    let (code_op, _) = self.lower_expr(&args[0], Some(&Type::Int))?;
+                    self.push_stmt(MirStmt::Call {
+                        dst: None,
+                        callee: "exit".to_string(),
+                        args: vec![code_op],
+                    });
+                    Ok((Operand::Unit, Type::Unit))
+                }
                 "map_new" => {
                     let (key_ty, val_ty) = match expected {
                         Some(Type::Map(k, v)) => ((**k).clone(), (**v).clone()),

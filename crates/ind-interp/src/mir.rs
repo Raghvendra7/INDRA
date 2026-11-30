@@ -275,6 +275,74 @@ impl<'a> MirInterp<'a> {
                     },
                 })
             }
+            "file_exists" => {
+                let Some(Value::String(p)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("`file_exists` expects String"));
+                };
+                Ok(Value::Bool(std::path::Path::new(p).exists()))
+            }
+            "list_dir" => {
+                let Some(Value::String(p)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("`list_dir` expects String"));
+                };
+                Ok(match std::fs::read_dir(p) {
+                    Ok(rd) => {
+                        let mut names: Vec<Value> = rd
+                            .filter_map(|e| e.ok())
+                            .map(|e| Value::String(e.file_name().to_string_lossy().to_string()))
+                            .collect();
+                        names.sort_by_key(|a| a.to_string());
+                        Value::Variant {
+                            enum_name: "Result".to_string(),
+                            variant: "Ok".to_string(),
+                            payload: vec![Value::List(Arc::new(Mutex::new(names)))],
+                        }
+                    }
+                    Err(e) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String(e.to_string())],
+                    },
+                })
+            }
+            "exec" => {
+                let Some(Value::String(cmd)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("`exec` expects String"));
+                };
+                Ok(
+                    match std::process::Command::new("/bin/sh")
+                        .arg("-c")
+                        .arg(cmd)
+                        .output()
+                    {
+                        Ok(out) if out.status.success() => Value::Variant {
+                            enum_name: "Result".to_string(),
+                            variant: "Ok".to_string(),
+                            payload: vec![Value::String(
+                                String::from_utf8_lossy(&out.stdout).to_string(),
+                            )],
+                        },
+                        Ok(out) => Value::Variant {
+                            enum_name: "Result".to_string(),
+                            variant: "Err".to_string(),
+                            payload: vec![Value::String(
+                                String::from_utf8_lossy(&out.stderr).to_string(),
+                            )],
+                        },
+                        Err(e) => Value::Variant {
+                            enum_name: "Result".to_string(),
+                            variant: "Err".to_string(),
+                            payload: vec![Value::String(e.to_string())],
+                        },
+                    },
+                )
+            }
+            "exit" => {
+                let Some(Value::Int(code)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("`exit` expects Int"));
+                };
+                std::process::exit(*code as i32);
+            }
             _ => {
                 let func = self
                     .functions

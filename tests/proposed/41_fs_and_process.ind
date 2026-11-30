@@ -1,0 +1,12 @@
+fn main() {
+    print(file_exists("Cargo.toml"))
+    print(file_exists("does_not_exist_12345.ind"))
+
+    let entries = list_dir(".").unwrap_or([])
+    print(entries.any(|e: String| e == "Cargo.toml"))
+
+    let out = exec("echo hello_indra").unwrap_or("")
+    print(out.trim())
+    let fail = exec("false")
+    print(fail.is_err())
+}
