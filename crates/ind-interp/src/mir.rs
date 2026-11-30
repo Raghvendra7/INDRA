@@ -410,6 +410,65 @@ impl<'a> MirInterp<'a> {
                 };
                 Ok(Value::Int(*x as i64))
             }
+            "append_file" => {
+                let (Some(Value::String(p)), Some(Value::String(c))) =
+                    (arg_vals.first(), arg_vals.get(1))
+                else {
+                    return Err(RuntimeError::err("`append_file` expects (String, String)"));
+                };
+                use std::io::Write;
+                let res = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .and_then(|mut f| f.write_all(c.as_bytes()));
+                Ok(match res {
+                    Ok(()) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Ok".to_string(),
+                        payload: vec![Value::Unit],
+                    },
+                    Err(e) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String(e.to_string())],
+                    },
+                })
+            }
+            "remove_file" => {
+                let Some(Value::String(p)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("`remove_file` expects String"));
+                };
+                Ok(match std::fs::remove_file(p) {
+                    Ok(()) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Ok".to_string(),
+                        payload: vec![Value::Unit],
+                    },
+                    Err(e) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String(e.to_string())],
+                    },
+                })
+            }
+            "create_dir" => {
+                let Some(Value::String(p)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("`create_dir` expects String"));
+                };
+                Ok(match std::fs::create_dir_all(p) {
+                    Ok(()) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Ok".to_string(),
+                        payload: vec![Value::Unit],
+                    },
+                    Err(e) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String(e.to_string())],
+                    },
+                })
+            }
             _ => {
                 let func = self
                     .functions
@@ -683,6 +742,39 @@ impl<'a> MirInterp<'a> {
                 };
                 let chars: Vec<Value> = s.chars().map(|c| Value::String(c.to_string())).collect();
                 Ok(Value::List(Arc::new(Mutex::new(chars))))
+            }
+            Rvalue::StringIndexOf { base, sub } => {
+                let Value::String(s) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("index_of on non-String"));
+                };
+                let Value::String(needle) = self.eval_op(sub, locals)? else {
+                    return Err(RuntimeError::err("index_of arg must be String"));
+                };
+                Ok(match s.find(needle.as_str()) {
+                    Some(idx) => Value::Variant {
+                        enum_name: "Option".to_string(),
+                        variant: "Some".to_string(),
+                        payload: vec![Value::Int(idx as i64)],
+                    },
+                    None => Value::Variant {
+                        enum_name: "Option".to_string(),
+                        variant: "None".to_string(),
+                        payload: Vec::new(),
+                    },
+                })
+            }
+            Rvalue::StringRepeat { base, count } => {
+                let Value::String(s) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("repeat on non-String"));
+                };
+                let Value::Int(n) = self.eval_op(count, locals)? else {
+                    return Err(RuntimeError::err("repeat count must be Int"));
+                };
+                Ok(Value::String(if n <= 0 {
+                    String::new()
+                } else {
+                    s.repeat(n as usize)
+                }))
             }
             Rvalue::StringSubstring { base, start, end } => {
                 let Value::String(s) = self.eval_op(base, locals)? else {

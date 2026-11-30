@@ -1,0 +1,16 @@
+fn main() {
+    let s = "hello indra world"
+    print(s.index_of("indra").unwrap_or(-1))
+    print(s.index_of("rust").is_none())
+    print("ab".repeat(3))
+
+    let dir = "/tmp/indra_fs_mut_test_dir"
+    let file = "/tmp/indra_fs_mut_test_dir/log.txt"
+    let _d = create_dir(dir)
+    let _w = write_file(file, "line1\n")
+    let _a = append_file(file, "line2\n")
+    print(file_exists(file))
+    print(read_file(file).unwrap_or("").trim())
+    print(remove_file(file).is_ok())
+    print(file_exists(file))
+}

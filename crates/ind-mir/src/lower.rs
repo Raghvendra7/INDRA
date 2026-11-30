@@ -1781,6 +1781,40 @@ impl<'a> FnLowerer<'a> {
                     });
                     Ok((Operand::Copy(id), Type::Int))
                 }
+                "append_file" => {
+                    let (p_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                    let (c_op, _) = self.lower_expr(&args[1], Some(&Type::String))?;
+                    let res_ty = Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+                    let id = self.alloc_local(None, res_ty.clone());
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "append_file".to_string(),
+                        args: vec![p_op, c_op],
+                    });
+                    Ok((Operand::Copy(id), res_ty))
+                }
+                "remove_file" => {
+                    let (p_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                    let res_ty = Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+                    let id = self.alloc_local(None, res_ty.clone());
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "remove_file".to_string(),
+                        args: vec![p_op],
+                    });
+                    Ok((Operand::Copy(id), res_ty))
+                }
+                "create_dir" => {
+                    let (p_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                    let res_ty = Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+                    let id = self.alloc_local(None, res_ty.clone());
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "create_dir".to_string(),
+                        args: vec![p_op],
+                    });
+                    Ok((Operand::Copy(id), res_ty))
+                }
                 "map_new" => {
                     let (key_ty, val_ty) = match expected {
                         Some(Type::Map(k, v)) => ((**k).clone(), (**v).clone()),
@@ -2471,6 +2505,29 @@ impl<'a> FnLowerer<'a> {
                         let ty = Type::List(Box::new(Type::String));
                         let id = self.assign_to_new_local(Rvalue::StringChars(b_op), ty.clone());
                         Ok((Operand::Copy(id), ty))
+                    }
+                    (Type::String, "index_of") => {
+                        let (sub_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                        let ty = Type::Option(Box::new(Type::Int));
+                        let id = self.assign_to_new_local(
+                            Rvalue::StringIndexOf {
+                                base: b_op,
+                                sub: sub_op,
+                            },
+                            ty.clone(),
+                        );
+                        Ok((Operand::Copy(id), ty))
+                    }
+                    (Type::String, "repeat") => {
+                        let (c_op, _) = self.lower_expr(&args[0], Some(&Type::Int))?;
+                        let id = self.assign_to_new_local(
+                            Rvalue::StringRepeat {
+                                base: b_op,
+                                count: c_op,
+                            },
+                            Type::String,
+                        );
+                        Ok((Operand::Copy(id), Type::String))
                     }
                     (Type::String, "substring") => {
                         let (s_op, _) = self.lower_expr(&args[0], Some(&Type::Int))?;

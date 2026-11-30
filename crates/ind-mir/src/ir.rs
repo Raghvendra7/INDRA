@@ -127,6 +127,14 @@ pub enum Rvalue {
         start: Operand,
         end: Operand,
     },
+    StringIndexOf {
+        base: Operand,
+        sub: Operand,
+    },
+    StringRepeat {
+        base: Operand,
+        count: Operand,
+    },
     ListJoin {
         base: Operand,
         sep: Operand,

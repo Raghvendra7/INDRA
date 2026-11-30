@@ -1173,6 +1173,30 @@ impl Checker {
                     }
                     Type::Int
                 }
+                "append_file" => {
+                    for (i, arg_ty) in arg_tys.iter().take(2).enumerate() {
+                        if !types_compatible(&Type::String, arg_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `String`, found `{arg_ty}`"),
+                                args[i].span(),
+                            ));
+                        }
+                    }
+                    Type::Result(Box::new(Type::Unit), Box::new(Type::String))
+                }
+                "remove_file" | "create_dir" => {
+                    if let Some(arg_ty) = arg_tys.first() {
+                        if !types_compatible(&Type::String, arg_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `String`, found `{arg_ty}`"),
+                                args[0].span(),
+                            ));
+                        }
+                    }
+                    Type::Result(Box::new(Type::Unit), Box::new(Type::String))
+                }
                 "map_new" => Type::Map(Box::new(Type::Unknown), Box::new(Type::Unknown)),
                 "set_new" => Type::Set(Box::new(Type::Unknown)),
                 "channel_new" => Type::Channel(Box::new(Type::Unknown)),
@@ -1419,6 +1443,30 @@ impl Checker {
                     }
                     (Type::String, "to_upper") | (Type::String, "to_lower") => Type::String,
                     (Type::String, "chars") => Type::List(Box::new(Type::String)),
+                    (Type::String, "index_of") => {
+                        if let Some(arg_ty) = arg_tys.first() {
+                            if !types_compatible(&Type::String, arg_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `String`, found `{arg_ty}`"),
+                                    args[0].span(),
+                                ));
+                            }
+                        }
+                        Type::Option(Box::new(Type::Int))
+                    }
+                    (Type::String, "repeat") => {
+                        if let Some(arg_ty) = arg_tys.first() {
+                            if !types_compatible(&Type::Int, arg_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `Int`, found `{arg_ty}`"),
+                                    args[0].span(),
+                                ));
+                            }
+                        }
+                        Type::String
+                    }
                     (Type::String, "substring") => {
                         for (i, arg_ty) in arg_tys.iter().take(2).enumerate() {
                             if !types_compatible(&Type::Int, arg_ty) {

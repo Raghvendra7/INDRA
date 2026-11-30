@@ -513,6 +513,15 @@ impl<'a> MirCodegen<'a> {
                     "    {lname} = ind_map_new(sizeof({kcty}), sizeof({vcty}), {str_key});"
                 );
             }
+            MirStmt::Assign(id, Rvalue::StringIndexOf { base, sub }) => {
+                let lname = local_name(*id);
+                let bop = emit_op(base);
+                let sop = emit_op(sub);
+                let _ = writeln!(
+                    out,
+                    "    {{ int64_t _idx = ind_str_index_of({bop}, {sop}); if (_idx >= 0) {{ {lname}.tag = 1; {lname}.val = _idx; }} else {{ {lname}.tag = 0; }} }}"
+                );
+            }
             MirStmt::Assign(id, Rvalue::MapGet { base, key, val_ty }) => {
                 let lname = local_name(*id);
                 let m = emit_op(base);
@@ -699,6 +708,28 @@ impl<'a> MirCodegen<'a> {
                     if let Some(d) = dst {
                         let x = emit_op(&args[0]);
                         let _ = writeln!(out, "    {} = (int64_t)({x});", local_name(*d));
+                    }
+                }
+                "append_file" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let p = emit_op(&args[0]);
+                        let c = emit_op(&args[1]);
+                        let _ = writeln!(out, "    {{ IndStr _err = NULL; if (ind_append_file({p}, {c}, &_err)) {{ {lname}.tag = 0; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
+                    }
+                }
+                "remove_file" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let p = emit_op(&args[0]);
+                        let _ = writeln!(out, "    {{ if (remove(({p})->data) == 0) {{ {lname}.tag = 0; }} else {{ {lname}.tag = 1; {lname}.err = ind_str_lit(\"remove failed\"); }} }}");
+                    }
+                }
+                "create_dir" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let p = emit_op(&args[0]);
+                        let _ = writeln!(out, "    {{ if (ind_create_dir(({p})->data)) {{ {lname}.tag = 0; }} else {{ {lname}.tag = 1; {lname}.err = ind_str_lit(\"mkdir failed\"); }} }}");
                     }
                 }
                 _ => {
@@ -985,6 +1016,10 @@ impl<'a> MirCodegen<'a> {
             Rvalue::StringToUpper(base) => format!("ind_str_upper({})", emit_op(base)),
             Rvalue::StringToLower(base) => format!("ind_str_lower({})", emit_op(base)),
             Rvalue::StringChars(base) => format!("ind_str_chars({})", emit_op(base)),
+            Rvalue::StringRepeat { base, count } => {
+                format!("ind_str_repeat({}, {})", emit_op(base), emit_op(count))
+            }
+            Rvalue::StringIndexOf { .. } => unreachable!("handled in emit_stmt"),
             Rvalue::StringSubstring { base, start, end } => format!(
                 "ind_str_substring({}, {}, {})",
                 emit_op(base),
@@ -1120,6 +1155,44 @@ static IndStr ind_list_join(IndList l, IndStr sep) {
     }
     buf[pos] = '\0';
     IndStr res = ind_str_slice(buf, pos);
+    free(buf);
+    return res;
+}
+
+static bool ind_append_file(IndStr p, IndStr c, IndStr* out_err) {
+    FILE* f = fopen(p->data, "ab");
+    if (!f) {
+        *out_err = ind_str_lit("failed to open file");
+        return false;
+    }
+    fwrite(c->data, 1, c->len, f);
+    fclose(f);
+    return true;
+}
+
+static bool ind_create_dir(const char* path) {
+    struct stat st;
+    if (stat(path, &st) == 0) return true;
+    return mkdir(path, 0755) == 0;
+}
+
+static int64_t ind_str_index_of(IndStr s, IndStr sub) {
+    if (sub->len == 0) return 0;
+    const char* found = strstr(s->data, sub->data);
+    if (!found) return -1;
+    return (int64_t)(found - s->data);
+}
+
+static IndStr ind_str_repeat(IndStr s, int64_t count) {
+    if (count <= 0 || s->len == 0) return ind_str_lit("");
+    size_t total = s->len * (size_t)count;
+    char* buf = (char*)malloc(total + 1);
+    if (!buf) ind_panic("out of memory");
+    for (int64_t i = 0; i < count; i++) {
+        memcpy(buf + (size_t)i * s->len, s->data, s->len);
+    }
+    buf[total] = '\0';
+    IndStr res = ind_str_slice(buf, total);
     free(buf);
     return res;
 }
