@@ -3,11 +3,13 @@
 pub mod ast;
 pub mod fmt;
 pub mod lexer;
+pub mod manifest;
 pub mod parser;
 pub mod span;
 
 pub use ast::Program;
 pub use fmt::format_program;
+pub use manifest::Manifest;
 pub use parser::parse;
 pub use span::{Pos, Span, SyntaxError};
 
@@ -49,16 +51,38 @@ fn load_recursive(
         span: Some(e.span),
     })?;
     let parent = canon.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let manifest_ctx = Manifest::find_for_file(&canon);
     for item in prog.items {
         match item {
             ast::Item::Import(imp) => {
-                let target = parent.join(&imp.path);
+                let target = resolve_import_path(parent, manifest_ctx.as_ref(), &imp.path);
                 load_recursive(&target, visited, out_items)?;
             }
             other => out_items.push(other),
         }
     }
     Ok(())
+}
+
+fn resolve_import_path(
+    parent: &std::path::Path,
+    manifest_ctx: Option<&(std::path::PathBuf, Manifest)>,
+    spec: &str,
+) -> std::path::PathBuf {
+    let is_explicit_rel =
+        spec.starts_with("./") || spec.starts_with("../") || spec.ends_with(".ind");
+    if !is_explicit_rel {
+        if let Some((manifest_dir, manifest)) = manifest_ctx {
+            if let Some(resolved) = manifest.resolve_import(manifest_dir, spec) {
+                return resolved;
+            }
+        }
+        let with_ext = parent.join(format!("{spec}.ind"));
+        if with_ext.is_file() {
+            return with_ext;
+        }
+    }
+    parent.join(spec)
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use std::process::{self, Command};
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: indra <init|run|check|build|fmt|test> [args...]");
+        eprintln!("usage: indra <init|add|run|check|build|fmt|test|doc|lsp> [args...]");
         process::exit(2);
     }
 
@@ -20,6 +20,13 @@ fn main() {
                 process::exit(2);
             };
             cmd_init(name);
+        }
+        "add" => {
+            let (Some(name), Some(dep_path)) = (args.get(1), args.get(2)) else {
+                eprintln!("usage: indra add <name> <path>");
+                process::exit(2);
+            };
+            cmd_add(name, dep_path);
         }
         "run" => {
             if let Some(path) = args.get(1) {
@@ -33,19 +40,19 @@ fn main() {
         }
         "check" => {
             let mut json = false;
-            let mut path: Option<&str> = None;
+            let mut path: Option<String> = None;
             for arg in &args[1..] {
                 if arg == "--format=json" {
                     json = true;
                 } else {
-                    path = Some(arg);
+                    path = Some(arg.clone());
                 }
             }
-            let Some(path) = path else {
+            let Some(path) = path.or_else(default_project_entry) else {
                 eprintln!("usage: indra check [--format=json] <file.ind>");
                 process::exit(2);
             };
-            cmd_check(path, json);
+            cmd_check(&path, json);
         }
         "build" => {
             let mut out_path: Option<String> = None;
@@ -60,7 +67,7 @@ fn main() {
                 }
                 i += 1;
             }
-            let Some(path) = path else {
+            let Some(path) = path.or_else(default_project_entry) else {
                 eprintln!("usage: indra build <file.ind> [-o <output>]");
                 process::exit(2);
             };
@@ -314,12 +321,49 @@ fn cmd_doc(path: &str) {
 }
 
 fn default_project_entry() -> Option<String> {
-    if std::path::Path::new("indra.toml").exists() && std::path::Path::new("src/main.ind").exists()
-    {
-        Some("src/main.ind".to_string())
-    } else {
-        None
+    let toml_path = std::path::Path::new("indra.toml");
+    if toml_path.is_file() {
+        if let Ok(src) = fs::read_to_string(toml_path) {
+            if let Ok(manifest) = ind_syntax::Manifest::parse(&src) {
+                if std::path::Path::new(&manifest.entry).exists() {
+                    return Some(manifest.entry);
+                }
+            }
+        }
+        if std::path::Path::new("src/main.ind").exists() {
+            return Some("src/main.ind".to_string());
+        }
     }
+    None
+}
+
+fn cmd_add(name: &str, dep_path: &str) {
+    if let Err(e) = add_dependency(std::path::Path::new("."), name, dep_path) {
+        eprintln!("indra: {e}");
+        process::exit(1);
+    }
+    println!("added dependency `{name}` -> `{dep_path}`");
+}
+
+fn add_dependency(project_dir: &std::path::Path, name: &str, dep_path: &str) -> Result<(), String> {
+    let toml_path = project_dir.join("indra.toml");
+    let src = fs::read_to_string(&toml_path)
+        .map_err(|e| format!("failed to read `{}`: {e}", toml_path.display()))?;
+    let mut manifest = ind_syntax::Manifest::parse(&src)?;
+    let resolved = if std::path::Path::new(dep_path).is_absolute() {
+        std::path::PathBuf::from(dep_path)
+    } else {
+        project_dir.join(dep_path)
+    };
+    if !resolved.exists() {
+        return Err(format!("dependency path `{dep_path}` does not exist"));
+    }
+    manifest
+        .dependencies
+        .insert(name.to_string(), std::path::PathBuf::from(dep_path));
+    fs::write(&toml_path, manifest.to_toml())
+        .map_err(|e| format!("failed to write `{}`: {e}", toml_path.display()))?;
+    Ok(())
 }
 
 fn cmd_init(name: &str) {
@@ -394,8 +438,70 @@ fn parse_source(path: &str, src: &str) -> ind_syntax::Program {
 
 #[cfg(test)]
 mod tests {
-    use super::init_project;
+    use super::{add_dependency, init_project};
     use std::fs;
+
+    #[test]
+    fn package_dependencies_resolve_in_run_and_build() {
+        let root = std::env::temp_dir().join(format!("indra_pkg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let lib_dir = root.join("mathlib");
+        let app_dir = root.join("app");
+
+        init_project(&lib_dir, "mathlib").expect("init mathlib");
+        fs::write(
+            lib_dir.join("src/lib.ind"),
+            "fn triple(x: Int): Int {\n    x * 3\n}\n",
+        )
+        .expect("write lib.ind");
+        fs::write(
+            lib_dir.join("src/extra.ind"),
+            "fn add_one(x: Int): Int {\n    x + 1\n}\n",
+        )
+        .expect("write extra.ind");
+
+        init_project(&app_dir, "app").expect("init app");
+        add_dependency(&app_dir, "mathlib", "../mathlib").expect("add dependency");
+        fs::write(
+            app_dir.join("src/main.ind"),
+            "import \"mathlib\"\nimport \"mathlib/extra\"\n\nfn main() {\n    print(add_one(triple(7)))\n}\n",
+        )
+        .expect("write app main.ind");
+
+        let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/indra");
+        let run_out = std::process::Command::new(&bin)
+            .arg("run")
+            .current_dir(&app_dir)
+            .output()
+            .expect("indra run");
+        assert!(
+            run_out.status.success(),
+            "indra run failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "22");
+
+        let exe = root.join("app_bin");
+        let build_out = std::process::Command::new(&bin)
+            .arg("build")
+            .arg("-o")
+            .arg(&exe)
+            .current_dir(&app_dir)
+            .output()
+            .expect("indra build");
+        assert!(
+            build_out.status.success(),
+            "indra build failed: {}",
+            String::from_utf8_lossy(&build_out.stderr)
+        );
+        let native_out = std::process::Command::new(&exe)
+            .output()
+            .expect("run native");
+        assert!(native_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&native_out.stdout).trim(), "22");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn init_creates_valid_project_layout() {
