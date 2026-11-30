@@ -3,19 +3,21 @@
 ## Summary
 All Core 0 (Levels 0-7) + M3 + M4 + M5 stdlib/DX milestones complete and merged into `main`!
 - Conformance + diagnostics: 21/21 passing (`indra run` via MIR interpreter + `indra check --format=json` covering E0001, E0002, E0004, E0005).
-- Native C11 backend (`--mode build`): 17/17 conformance + all 19 proposed tests (`18`–`36`) passing with refcounted `IndStr`/`IndList`/`IndMap`/`IndClosure` and checked `i64` arithmetic.
-- Stdlib v0 (`spec/03-stdlib-v0.md` DRAFT) & M5 builtins: `args`, `read_stdin`, `read_file`, `write_file`, `env_var`, `json_get`, `parse_int`, `Map<K, V>` (`map_new`/`Map.new`, `set`, `get`, `contains`, `len`, `keys`), `List.fold`, `String.lines`, `String.contains`, `String.trim`, `String.split`, `String.starts_with`, `String.ends_with`, `String.replace` + `examples/log_filter.ind`.
-- Tooling & DX: `indra fmt`, `indra test` (`#[test]` + `assert`), `indra init`, `indra add` (`indra.toml` `[dependencies]` path resolution), `indra doc` (`///` + `//@`), `indra lsp` (diagnostics, formatting, go-to-definition).
-- Language features: `|>` pipe operator, `defer`, multi-file & package `import`, `Float` ops, generic `struct`/`enum`/`fn`, `impl` methods, named/default args, multi-line `"""..."""` strings, `trait` + `impl Trait for Type`, struct destructuring `let`, first-class closures with captures (`fn(T): R`, `|x: T| expr`, `|| expr`), and `List.map`/`List.filter`/`List.fold`.
+- Native C11 backend (`--mode build`): 17/17 conformance + all 20 proposed tests (`18`–`37`) passing with refcounted `IndStr`/`IndList`/`IndMap`/`IndClosure`/`IndTask`/`IndChan` and checked `i64` arithmetic.
+- Stdlib v0 (`spec/03-stdlib-v0.md` DRAFT) & M5/M6 builtins: `args`, `read_stdin`, `read_file`, `write_file`, `env_var`, `json_get`, `parse_int`, `Map<K, V>` (`map_new`/`Map.new`, `set`, `get`, `contains`, `len`, `keys`), `Task<T>` (`spawn`, `.join()`), `Channel<T>` (`channel_new`/`Channel.new`, `.send()`, `.recv()`), `List.fold`, `String.lines`, `String.contains`, `String.trim`, `String.split`, `String.starts_with`, `String.ends_with`, `String.replace` + `examples/log_filter.ind`.
+- Tooling & DX: `indra fmt`, `indra test` (`#[test]` + `assert`), `indra init`, `indra add` (path + `--git`), `indra fetch` (`indra.toml` + `indra.lock`), `indra doc` (`///` + `//@`), `indra lsp` (diagnostics, formatting, go-to-definition).
+- Language features: `|>` pipe operator, `defer`, multi-file & package `import`, `Float` ops, generic `struct`/`enum`/`fn`, `impl` methods, named/default args, multi-line `"""..."""` strings, `trait` + `impl Trait for Type`, struct destructuring `let`, first-class closures with captures (`fn(T): R`, `|x: T| expr`, `|| expr`), concurrency (`spawn`, `Task<T>`, `Channel<T>`), and `List.map`/`List.filter`/`List.fold`.
 
 ## Current level / pass count
-- Level: 7 + M3 + M4 + M5 + M6 (`indra.toml` dependencies + First-class closures)
-- Conformance: 21/21 (run + diagnostics), 17/17 (native C11 build), 19/19 proposed tests (`18`–`36` in both run and build modes)
+- Level: 7 + M3 + M4 + M5 + M6 (`indra.toml` path/git deps + `indra.lock`, first-class closures, `spawn`/`Task<T>`/`Channel<T>` concurrency)
+- Conformance: 21/21 (run + diagnostics), 17/17 (native C11 build), 20/20 proposed tests (`18`–`37` in both run and build modes)
 
 ## Next step
-M6+ next options: Cranelift/LLVM backend, remote/git registry dependencies in `indra.toml`, or async/concurrency primitives.
+M7+ next options: Cranelift/LLVM native backend, REPL (`indra repl`), or `Set<T>` & `Result`/`Option` combinators.
 
 ## Log
+- 2026-11-30: Added `spawn(|| ...)`, `Task<T>.join()`, and `Channel<T>` (`Channel.new`, `send`, `recv`) across typechecker, MIR, thread-safe `Arc<Mutex<...>>` interpreter, and POSIX `pthread.h` C11 runtime (test 37).
+- 2026-11-30: Added git dependencies in `indra.toml`, `indra.lock` lockfile generation/pinning, `indra add --git`, and `indra fetch`.
 - 2026-11-30: Added first-class closures with captures (`fn(T): R` type syntax, `||` zero-arg lambdas, closure lifting, MIR `MakeClosure`/`CallClosure`, interpreter + refcounted `IndClosure` in C11, and closure-valued `List.map`/`filter`/`fold`; test 36).
 - 2026-11-30: Added `indra.toml` `[dependencies]` path resolution (`import "pkg"`, `import "pkg/sub"`) and `indra add <name> <path>` CLI command.
 - 2026-11-30: Added `Map<K, V>` (`map_new`/`Map.new`, `set`, `get`, `contains`, `len`, `keys`) across typechecker, MIR, interpreter, and refcounted C11 runtime (test 35).
