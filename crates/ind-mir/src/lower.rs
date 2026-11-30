@@ -3480,11 +3480,24 @@ impl<'a> FnLowerer<'a> {
             if res_ty == Type::Unknown {
                 res_ty = body_ty;
                 if res_ty != Type::Unit {
-                    res_id = Some(self.alloc_local(None, res_ty.clone()));
+                    let rid = self.alloc_local(None, res_ty.clone());
+                    if is_refcounted(&res_ty) {
+                        // Track `rid` in the enclosing scope (before this arm's scope).
+                        let len = self.rc_scopes.len();
+                        if len >= 2 {
+                            self.rc_scopes[len - 2].push(rid);
+                        }
+                    }
+                    res_id = Some(rid);
                 }
             }
             if !self.terminated {
                 if let Some(rid) = res_id {
+                    if let Operand::Copy(src) = &body_op {
+                        if is_refcounted(&res_ty) {
+                            self.push_stmt(MirStmt::Retain(*src));
+                        }
+                    }
                     self.push_stmt(MirStmt::Assign(rid, Rvalue::Use(body_op)));
                 }
                 self.pop_scope()?;

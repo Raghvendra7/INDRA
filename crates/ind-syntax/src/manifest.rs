@@ -399,8 +399,13 @@ impl Manifest {
             Some((p, s)) => (p, Some(s)),
             None => (spec, None),
         };
-        let Some(dep_root) = self.ensure_dep_root(manifest_dir, pkg)? else {
-            return Ok(None);
+        let dep_root = if pkg == self.name {
+            manifest_dir.to_path_buf()
+        } else {
+            let Some(root) = self.ensure_dep_root(manifest_dir, pkg)? else {
+                return Ok(None);
+            };
+            root
         };
         if let Some(sub_path) = sub {
             let file_name = if sub_path.ends_with(".ind") {

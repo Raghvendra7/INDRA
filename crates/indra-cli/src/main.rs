@@ -256,14 +256,19 @@ fn cmd_build(path: &str, exe: &str) {
         eprintln!("indra: failed to write temp C file: {e}");
         process::exit(1);
     }
-    let output = Command::new("clang")
-        .arg("-std=c11")
+    let mut cc = Command::new("clang");
+    cc.arg("-std=c11")
         .arg("-O1")
         .arg(&c_path)
         .arg("-lpthread")
         .arg("-o")
-        .arg(exe)
-        .output();
+        .arg(exe);
+    if let Ok(extra) = env::var("INDRA_CC_FLAGS") {
+        for flag in extra.split_whitespace() {
+            cc.arg(flag);
+        }
+    }
+    let output = cc.output();
     let _ = fs::remove_file(&c_path);
     match output {
         Ok(o) if o.status.success() => {}
@@ -917,6 +922,80 @@ mod tests {
             String::from_utf8_lossy(&run_out.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "INDRA");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn publish_and_use_http_package() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let http_pkg = manifest_dir.join("../../packages/http");
+        let bin = manifest_dir.join("../../target/debug/indra");
+
+        let test_out = std::process::Command::new(&bin)
+            .arg("test")
+            .current_dir(&http_pkg)
+            .output()
+            .expect("indra test packages/http");
+        assert!(
+            test_out.status.success(),
+            "indra test packages/http failed: {}\n{}",
+            String::from_utf8_lossy(&test_out.stdout),
+            String::from_utf8_lossy(&test_out.stderr)
+        );
+
+        let root = std::env::temp_dir().join(format!("indra_http_reg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let reg_dir = root.join("registry");
+        let app_dir = root.join("app");
+
+        super::publish_package(&http_pkg, Some(&reg_dir.to_string_lossy())).expect("publish http");
+        init_project(&app_dir, "http_app").expect("init http_app");
+        add_dependency_spec(
+            &app_dir,
+            "http",
+            ind_syntax::manifest::DepSpec::Registry {
+                version: "^0.1.0".to_string(),
+                registry: Some(reg_dir.to_string_lossy().to_string()),
+            },
+        )
+        .expect("add http dep");
+        fs::write(
+            app_dir.join("src/main.ind"),
+            "import \"http\"\n\nfn main() {\n    let raw_req = format_request(\"GET\", \"localhost\", \"/ping\", \"\")\n    match parse_request(raw_req) {\n        Ok(req) => {\n            let resp = if req.path == \"/ping\" { http_ok(\"ok\") } else { http_not_found(\"no\") }\n            let raw_resp = format_response(resp)\n            match parse_response(raw_resp) {\n                Ok(r) => print(\"{r.status}:{r.body}\"),\n                Err(e) => print(e),\n            }\n        }\n        Err(e) => print(e),\n    }\n}\n",
+        )
+        .expect("write http_app main.ind");
+
+        let run_out = std::process::Command::new(&bin)
+            .arg("run")
+            .current_dir(&app_dir)
+            .output()
+            .expect("indra run http_app");
+        assert!(
+            run_out.status.success(),
+            "indra run http_app failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "200:ok");
+
+        let exe = root.join("http_app_bin");
+        let build_out = std::process::Command::new(&bin)
+            .arg("build")
+            .arg("-o")
+            .arg(&exe)
+            .current_dir(&app_dir)
+            .output()
+            .expect("indra build http_app");
+        assert!(
+            build_out.status.success(),
+            "indra build http_app failed: {}",
+            String::from_utf8_lossy(&build_out.stderr)
+        );
+        let bin_out = std::process::Command::new(&exe)
+            .output()
+            .expect("run http_app_bin");
+        assert!(bin_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&bin_out.stdout).trim(), "200:ok");
 
         let _ = fs::remove_dir_all(&root);
     }

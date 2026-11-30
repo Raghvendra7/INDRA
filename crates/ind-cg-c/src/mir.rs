@@ -21,6 +21,19 @@ pub fn emit_c_mir(program: &MirProgram) -> Result<String, String> {
     cg.generate()
 }
 
+fn retain_call(ty: &Type, expr: &str) -> Option<String> {
+    match ty {
+        Type::String => Some(format!("ind_str_retain({expr}); ")),
+        Type::List(_) => Some(format!("ind_list_retain({expr}); ")),
+        Type::Map(_, _) | Type::Set(_) => Some(format!("ind_map_retain({expr}); ")),
+        Type::Fn(_, _) => Some(format!("ind_closure_retain({expr}); ")),
+        Type::Task(_) => Some(format!("ind_task_retain({expr}); ")),
+        Type::Channel(_) => Some(format!("ind_chan_retain({expr}); ")),
+        Type::TcpListener | Type::TcpStream => Some(format!("ind_socket_retain({expr}); ")),
+        _ => None,
+    }
+}
+
 struct MirCodegen<'a> {
     program: &'a MirProgram,
     option_types: BTreeMap<String, Type>,
@@ -180,11 +193,20 @@ impl<'a> MirCodegen<'a> {
                             Type::List(_) => {
                                 let _ = writeln!(out, "    ind_list_release(env->c{i});");
                             }
-                            Type::Map(_, _) => {
+                            Type::Map(_, _) | Type::Set(_) => {
                                 let _ = writeln!(out, "    ind_map_release(env->c{i});");
                             }
                             Type::Fn(_, _) => {
                                 let _ = writeln!(out, "    ind_closure_release(env->c{i});");
+                            }
+                            Type::Task(_) => {
+                                let _ = writeln!(out, "    ind_task_release(env->c{i});");
+                            }
+                            Type::Channel(_) => {
+                                let _ = writeln!(out, "    ind_chan_release(env->c{i});");
+                            }
+                            Type::TcpListener | Type::TcpStream => {
+                                let _ = writeln!(out, "    ind_socket_release(env->c{i});");
                             }
                             _ => {}
                         }
@@ -355,9 +377,10 @@ impl<'a> MirCodegen<'a> {
                 let ecty = self.c_type(elem_ty);
                 let _ = writeln!(out, "    {lname} = ind_list_new(sizeof({ecty}));");
                 for item in items {
+                    let retain = retain_call(elem_ty, "_it").unwrap_or_default();
                     let _ = writeln!(
                         out,
-                        "    {{ {ecty} _it = {}; ind_list_push({lname}, &_it); }}",
+                        "    {{ {ecty} _it = {}; {retain}ind_list_push({lname}, &_it); }}",
                         emit_op(item)
                     );
                 }
@@ -387,11 +410,20 @@ impl<'a> MirCodegen<'a> {
                             Type::List(_) => {
                                 let _ = writeln!(out, "        ind_list_retain(_env->c{i});");
                             }
-                            Type::Map(_, _) => {
+                            Type::Map(_, _) | Type::Set(_) => {
                                 let _ = writeln!(out, "        ind_map_retain(_env->c{i});");
                             }
                             Type::Fn(_, _) => {
                                 let _ = writeln!(out, "        ind_closure_retain(_env->c{i});");
+                            }
+                            Type::Task(_) => {
+                                let _ = writeln!(out, "        ind_task_retain(_env->c{i});");
+                            }
+                            Type::Channel(_) => {
+                                let _ = writeln!(out, "        ind_chan_retain(_env->c{i});");
+                            }
+                            Type::TcpListener | Type::TcpStream => {
+                                let _ = writeln!(out, "        ind_socket_retain(_env->c{i});");
                             }
                             _ => {}
                         }
@@ -528,9 +560,10 @@ impl<'a> MirCodegen<'a> {
                 let m = emit_op(base);
                 let k = emit_op(key);
                 let vcty = self.c_type(val_ty);
+                let val_retain = retain_call(val_ty, &format!("{lname}.val")).unwrap_or_default();
                 let _ = writeln!(
                     out,
-                    "    {{ __typeof__({k}) _mk = {k}; void* _mp = ind_map_get_ptr({m}, &_mk); if (_mp) {{ {lname}.tag = 1; {lname}.val = *({vcty}*)_mp; }} else {{ {lname}.tag = 0; }} }}"
+                    "    {{ __typeof__({k}) _mk = {k}; void* _mp = ind_map_get_ptr({m}, &_mk); if (_mp) {{ {lname}.tag = 1; {lname}.val = *({vcty}*)_mp; {val_retain}}} else {{ {lname}.tag = 0; }} }}"
                 );
             }
             MirStmt::Assign(id, Rvalue::MapContains { base, key }) => {
@@ -547,6 +580,56 @@ impl<'a> MirCodegen<'a> {
                 let lty = &f.locals[id.0].ty;
                 if *lty == Type::Unit {
                     return Ok(());
+                }
+                match rval {
+                    Rvalue::StructLit { name, fields } => {
+                        if let Some(sfields) = self.program.structs.get(name) {
+                            for (fname, fop) in fields {
+                                if let Some((_, fty)) = sfields.iter().find(|(n, _)| n == fname) {
+                                    if let Some(rc) = retain_call(fty, &emit_op(fop)) {
+                                        let _ = writeln!(out, "    {rc}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Rvalue::EnumVariant {
+                        enum_name,
+                        variant,
+                        payload,
+                    } => {
+                        if let Some(variants) = self.program.enums.get(enum_name) {
+                            if let Some((_, ptys)) = variants.iter().find(|(v, _)| v == variant) {
+                                for (p, pty) in payload.iter().zip(ptys.iter()) {
+                                    if let Some(rc) = retain_call(pty, &emit_op(p)) {
+                                        let _ = writeln!(out, "    {rc}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Rvalue::OptionSome(op, Type::Option(inner)) => {
+                        if let Some(rc) = retain_call(inner, &emit_op(op)) {
+                            let _ = writeln!(out, "    {rc}");
+                        }
+                    }
+                    Rvalue::ResultOk {
+                        val,
+                        res_ty: Type::Result(ok_ty, _),
+                    } => {
+                        if let Some(rc) = retain_call(ok_ty, &emit_op(val)) {
+                            let _ = writeln!(out, "    {rc}");
+                        }
+                    }
+                    Rvalue::ResultErr {
+                        val,
+                        res_ty: Type::Result(_, err_ty),
+                    } => {
+                        if let Some(rc) = retain_call(err_ty, &emit_op(val)) {
+                            let _ = writeln!(out, "    {rc}");
+                        }
+                    }
+                    _ => {}
                 }
                 let rhs = self.emit_rvalue(out, f, rval, lty)?;
                 let _ = writeln!(out, "    {lname} = {rhs};");
@@ -792,18 +875,51 @@ impl<'a> MirCodegen<'a> {
             MirStmt::ListPush { list, item } => {
                 let l = emit_op(list);
                 let i = emit_op(item);
+                let retain = match list {
+                    Operand::Copy(lid) => {
+                        if let Some(local) = f.locals.iter().find(|loc| loc.id == *lid) {
+                            if let Type::List(inner) = &local.ty {
+                                retain_call(inner, "_item").unwrap_or_default()
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        }
+                    }
+                    _ => String::new(),
+                };
                 let _ = writeln!(
                     out,
-                    "    {{ __typeof__({i}) _item = {i}; ind_list_push({l}, &_item); }}"
+                    "    {{ __typeof__({i}) _item = {i}; {retain}ind_list_push({l}, &_item); }}"
                 );
             }
             MirStmt::MapSet { map, key, val } => {
                 let m = emit_op(map);
                 let k = emit_op(key);
                 let v = emit_op(val);
+                let (k_retain, v_retain) = match map {
+                    Operand::Copy(lid) => {
+                        if let Some(local) = f.locals.iter().find(|loc| loc.id == *lid) {
+                            match &local.ty {
+                                Type::Map(kty, vty) => (
+                                    retain_call(kty, "_mk").unwrap_or_default(),
+                                    retain_call(vty, "_mv").unwrap_or_default(),
+                                ),
+                                Type::Set(kty) => {
+                                    (retain_call(kty, "_mk").unwrap_or_default(), String::new())
+                                }
+                                _ => (String::new(), String::new()),
+                            }
+                        } else {
+                            (String::new(), String::new())
+                        }
+                    }
+                    _ => (String::new(), String::new()),
+                };
                 let _ = writeln!(
                     out,
-                    "    {{ __typeof__({k}) _mk = {k}; __typeof__({v}) _mv = {v}; ind_map_set({m}, &_mk, &_mv); }}"
+                    "    {{ __typeof__({k}) _mk = {k}; __typeof__({v}) _mv = {v}; {k_retain}{v_retain}ind_map_set({m}, &_mk, &_mv); }}"
                 );
             }
             MirStmt::Print(op, ty) => {
@@ -1400,19 +1516,19 @@ static IndStr ind_exec(IndStr cmd, IndStr* out_err) {
 }
 
 static void ind_str_retain(IndStr s) {
-    if (s) s->rc++;
+    if (s) __atomic_add_fetch(&s->rc, 1, __ATOMIC_RELAXED);
 }
 
 static void ind_str_release(IndStr s) {
-    if (s && --s->rc == 0) free(s);
+    if (s && __atomic_sub_fetch(&s->rc, 1, __ATOMIC_ACQ_REL) == 0) free(s);
 }
 
 static void ind_list_retain(IndList l) {
-    if (l) l->rc++;
+    if (l) __atomic_add_fetch(&l->rc, 1, __ATOMIC_RELAXED);
 }
 
 static void ind_list_release(IndList l) {
-    if (l && --l->rc == 0) {
+    if (l && __atomic_sub_fetch(&l->rc, 1, __ATOMIC_ACQ_REL) == 0) {
         free(l->data);
         free(l);
     }
@@ -1620,11 +1736,11 @@ static IndMap ind_map_new(size_t key_size, size_t val_size, int str_key) {
 }
 
 static void ind_map_retain(IndMap m) {
-    if (m) m->rc++;
+    if (m) __atomic_add_fetch(&m->rc, 1, __ATOMIC_RELAXED);
 }
 
 static void ind_map_release(IndMap m) {
-    if (m && --m->rc == 0) {
+    if (m && __atomic_sub_fetch(&m->rc, 1, __ATOMIC_ACQ_REL) == 0) {
         free(m->keys);
         free(m->vals);
         free(m);
@@ -1711,11 +1827,11 @@ static IndClosure ind_closure_new(void* fn, void* env, void (*drop_env)(void*)) 
 }
 
 static void ind_closure_retain(IndClosure c) {
-    if (c) c->rc++;
+    if (c) __atomic_add_fetch(&c->rc, 1, __ATOMIC_RELAXED);
 }
 
 static void ind_closure_release(IndClosure c) {
-    if (c && --c->rc == 0) {
+    if (c && __atomic_sub_fetch(&c->rc, 1, __ATOMIC_ACQ_REL) == 0) {
         if (c->drop_env && c->env) c->drop_env(c->env);
         free(c);
     }
@@ -1751,11 +1867,11 @@ static void* ind_task_join(IndTask t) {
 }
 
 static void ind_task_retain(IndTask t) {
-    if (t) t->rc++;
+    if (t) __atomic_add_fetch(&t->rc, 1, __ATOMIC_RELAXED);
 }
 
 static void ind_task_release(IndTask t) {
-    if (t && --t->rc == 0) {
+    if (t && __atomic_sub_fetch(&t->rc, 1, __ATOMIC_ACQ_REL) == 0) {
         if (!t->joined) pthread_join(t->thread, NULL);
         free(t);
     }
@@ -1822,11 +1938,11 @@ static void ind_chan_recv(IndChan ch, void* out) {
 }
 
 static void ind_chan_retain(IndChan ch) {
-    if (ch) ch->rc++;
+    if (ch) __atomic_add_fetch(&ch->rc, 1, __ATOMIC_RELAXED);
 }
 
 static void ind_chan_release(IndChan ch) {
-    if (ch && --ch->rc == 0) {
+    if (ch && __atomic_sub_fetch(&ch->rc, 1, __ATOMIC_ACQ_REL) == 0) {
         IndChanNode* cur = ch->head;
         while (cur) {
             IndChanNode* nxt = cur->next;
@@ -1857,7 +1973,7 @@ static IndSocket ind_socket_new(int fd, uint16_t port) {
 }
 
 static void ind_socket_retain(IndSocket s) {
-    if (s) s->rc++;
+    if (s) __atomic_add_fetch(&s->rc, 1, __ATOMIC_RELAXED);
 }
 
 static void ind_socket_close(IndSocket s) {
@@ -1868,7 +1984,7 @@ static void ind_socket_close(IndSocket s) {
 }
 
 static void ind_socket_release(IndSocket s) {
-    if (s && --s->rc == 0) {
+    if (s && __atomic_sub_fetch(&s->rc, 1, __ATOMIC_ACQ_REL) == 0) {
         if (s->fd >= 0) close(s->fd);
         free(s);
     }

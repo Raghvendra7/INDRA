@@ -1,0 +1,28 @@
+import "http"
+
+fn router(req: HttpRequest): HttpResponse {
+    if req.method == "GET" && req.path == "/hello" {
+        http_ok("hello indra")
+    } else if req.method == "POST" && req.path == "/echo" {
+        http_ok("echo:{req.body}")
+    } else {
+        http_not_found("missing:{req.path}")
+    }
+}
+
+fn main() {
+    match tcp_listen("127.0.0.1:0") {
+        Ok(listener) => {
+            let port = listener.port()
+            let server = spawn(|| http_serve_one(listener, router))
+            let resp = http_get("127.0.0.1:{port}", "localhost", "/hello")
+            let _served = server.join()
+            listener.close()
+            match resp {
+                Ok(r) => print("{r.status}:{r.body}"),
+                Err(e) => print("err:{e}"),
+            }
+        },
+        Err(e) => print("listen:{e}"),
+    }
+}

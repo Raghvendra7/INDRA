@@ -9,13 +9,14 @@ All Core 0 (Levels 0-7) + M3 + M4 + M5 stdlib/DX milestones complete and merged 
 - Language features: `|>` pipe operator, `defer`, multi-file & package `import` (`indra.toml` + `indra.lock` + semver `^`/`~`/`>=`/`=` + registry index), `Float` ops, generic `struct`/`enum`/`fn`, `impl` methods, named/default args, multi-line `"""..."""` strings, `trait` + `impl Trait for Type`, struct destructuring `let`, `match` guards (`if cond =>`), first-class closures with captures (`fn(T): R`, `|x: T| expr`, `|| expr`), and concurrency (`spawn`, `Task<T>`, `Channel<T>`).
 
 ## Current level / pass count
-- Level: 7 + M3–M16 (Package registry index, `indra publish`, `indra add <pkg>@<ver>`)
+- Level: 7 + M3–M17 (HTTP/1.1 client/server library package `packages/http` + atomic C11 refcounting & MIR match retain fixes)
 - Conformance: 21/21 (run + diagnostics), 17/17 (native C11 build), 28/28 proposed tests (`18`–`45` in both run and build modes)
 
 ## Next step
-M17+ next options: Cranelift/LLVM native backend or HTTP client/server library package in registry.
+M18+ next options: Cranelift/LLVM native backend or LSP workspace symbol/completion support.
 
 ## Log
+- 2026-12-01: Added pure-IND-RA `packages/http` HTTP/1.1 client/server library (`HttpRequest`, `HttpResponse`, `parse_request`, `parse_response`, `http_get`, `http_post`, `http_serve_one`, `http_serve` + `#[test]` suite + `examples/loopback.ind`), self-package `import` resolution in `Manifest::resolve_import`, and fixed C11 atomic refcounting, container/struct/enum retains, and MIR `lower_match` refcount retention (verified with ASan + `indra run` + `indra build` + `publish_and_use_http_package`).
 - 2026-11-30: Added local/shared package registry index (`RegistryIndex`, `DepSpec::Registry`), `indra publish`, and `indra add <pkg>@<ver>`.
 - 2026-11-30: Added semver version constraint parsing/validation (`^`, `~`, `>=`, `=`) in `indra.toml`, `indra update`, `indra clean`, and project-wide `indra test` discovery.
 - 2026-11-30: Added pure-INDRA HTTP/1.1 server example (`examples/http_server.ind` with `#[test]` unit tests) and recursive directory/project support in `indra fmt`.

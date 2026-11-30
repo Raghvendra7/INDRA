@@ -1,0 +1,187 @@
+struct HttpRequest {
+    method: String,
+    path: String,
+    version: String,
+    headers: Map<String, String>,
+    body: String,
+}
+
+struct HttpResponse {
+    status: Int,
+    reason: String,
+    headers: Map<String, String>,
+    body: String,
+}
+
+fn split_head_body(raw: String): List<String> {
+    match raw.index_of("\r\n\r\n") {
+        Some(idx) => {
+            let head = raw.substring(0, idx)
+            let body = raw.substring(idx + 4, raw.len())
+            [head, body]
+        },
+        None => match raw.index_of("\n\n") {
+            Some(lf_idx) => {
+                let head = raw.substring(0, lf_idx)
+                let body = raw.substring(lf_idx + 2, raw.len())
+                [head, body]
+            },
+            None => [raw, ""],
+        },
+    }
+}
+
+fn parse_headers(lines: List<String>, start: Int): Map<String, String> {
+    let headers: Map<String, String> = Map.new()
+    let mut i = start
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.len() > 0 {
+            match line.index_of(":") {
+                Some(colon) => {
+                    if colon > 0 {
+                        let name = line.substring(0, colon).trim().to_lower()
+                        let value = line.substring(colon + 1, line.len()).trim()
+                        headers.set(name, value)
+                    }
+                },
+                None => {},
+            }
+        }
+        i = i + 1
+    }
+    headers
+}
+
+fn parse_request(raw: String): Result<HttpRequest, String> {
+    let parts = split_head_body(raw)
+    let head = parts[0]
+    let body = parts[1]
+    let lines = head.lines()
+    if lines.len() == 0 {
+        return Err("empty HTTP request")
+    }
+    let req_line = lines[0].trim()
+    if req_line.len() == 0 {
+        return Err("empty request line")
+    }
+    let tokens = req_line.split(" ")
+    if tokens.len() < 2 {
+        return Err("malformed request line: {req_line}")
+    }
+    let method = tokens[0]
+    let path = tokens[1]
+    let version = if tokens.len() >= 3 {
+        tokens[2]
+    } else {
+        "HTTP/1.1"
+    }
+    let headers = parse_headers(lines, 1)
+    Ok(HttpRequest { method: method, path: path, version: version, headers: headers, body: body })
+}
+
+fn parse_response(raw: String): Result<HttpResponse, String> {
+    let parts = split_head_body(raw)
+    let head = parts[0]
+    let body = parts[1]
+    let lines = head.lines()
+    if lines.len() == 0 {
+        return Err("empty HTTP response")
+    }
+    let status_line = lines[0].trim()
+    match status_line.index_of(" ") {
+        None => Err("malformed status line: {status_line}"),
+        Some(sp1) => {
+            let rest = status_line.substring(sp1 + 1, status_line.len()).trim()
+            let sp2 = rest.index_of(" ")
+            let code_str = match sp2 {
+                Some(idx) => rest.substring(0, idx),
+                None => rest,
+            }
+            let reason = match sp2 {
+                Some(idx) => rest.substring(idx + 1, rest.len()).trim(),
+                None => "",
+            }
+            let status = parse_int(code_str)?
+            let headers = parse_headers(lines, 1)
+            Ok(HttpResponse { status: status, reason: reason, headers: headers, body: body })
+        },
+    }
+}
+
+fn http_ok(body: String): HttpResponse {
+    let headers: Map<String, String> = Map.new()
+    headers.set("content-type", "text/plain")
+    HttpResponse { status: 200, reason: "OK", headers: headers, body: body }
+}
+
+fn http_not_found(body: String): HttpResponse {
+    let headers: Map<String, String> = Map.new()
+    headers.set("content-type", "text/plain")
+    HttpResponse { status: 404, reason: "Not Found", headers: headers, body: body }
+}
+
+fn http_bad_request(body: String): HttpResponse {
+    let headers: Map<String, String> = Map.new()
+    headers.set("content-type", "text/plain")
+    HttpResponse { status: 400, reason: "Bad Request", headers: headers, body: body }
+}
+
+fn format_request(method: String, host: String, path: String, body: String): String {
+    let len = body.len()
+    if len > 0 {
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}"
+    } else {
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    }
+}
+
+fn format_response(resp: HttpResponse): String {
+    let len = resp.body.len()
+    let ct = resp.headers.get("content-type").unwrap_or("text/plain")
+    let status = resp.status
+    let reason = resp.reason
+    let body = resp.body
+    "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}"
+}
+
+fn http_request(addr: String, method: String, host: String, path: String, body: String): Result<HttpResponse, String> {
+    let stream = tcp_connect(addr)?
+    let raw_req = format_request(method, host, path, body)
+    stream.write(raw_req)?
+    let raw_resp = stream.read()?
+    stream.close()
+    parse_response(raw_resp)
+}
+
+fn http_get(addr: String, host: String, path: String): Result<HttpResponse, String> {
+    http_request(addr, "GET", host, path, "")
+}
+
+fn http_post(addr: String, host: String, path: String, body: String): Result<HttpResponse, String> {
+    http_request(addr, "POST", host, path, body)
+}
+
+fn handle_http_conn(conn: TcpStream, handler: fn(HttpRequest): HttpResponse): Result<Int, String> {
+    let raw = conn.read()?
+    let resp = match parse_request(raw) {
+        Ok(req) => handler(req),
+        Err(msg) => http_bad_request(msg),
+    }
+    conn.write(format_response(resp))?
+    conn.close()
+    Ok(1)
+}
+
+fn http_serve_one(listener: TcpListener, handler: fn(HttpRequest): HttpResponse): Result<Int, String> {
+    let conn = listener.accept()?
+    handle_http_conn(conn, handler)
+}
+
+fn http_serve(listener: TcpListener, handler: fn(HttpRequest): HttpResponse): Result<Int, String> {
+    loop {
+        let conn = listener.accept()?
+        let _t = spawn(|| handle_http_conn(conn, handler))
+    }
+    Ok(0)
+}

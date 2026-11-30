@@ -1,0 +1,74 @@
+import "http"
+
+fn test_router(req: HttpRequest): HttpResponse {
+    if req.method == "GET" && req.path == "/hello" {
+        http_ok("hello indra")
+    } else if req.method == "POST" && req.path == "/echo" {
+        http_ok("echo:{req.body}")
+    } else {
+        http_not_found("missing:{req.path}")
+    }
+}
+
+#[test]
+fn test_parse_request() {
+    let raw = "POST /items HTTP/1.1\r\nHost: example.com\r\nContent-Type: text/plain\r\n\r\nid=1"
+    let req = parse_request(raw)
+    assert(req.is_ok())
+    match req {
+        Ok(r) => {
+            assert(r.method == "POST")
+            assert(r.path == "/items")
+            assert(r.headers.get("host").unwrap_or("") == "example.com")
+            assert(r.body == "id=1")
+        }
+        Err(e) => assert(false, e),
+    }
+}
+
+#[test]
+fn test_parse_response() {
+    let raw = "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\n\r\ncreated"
+    let resp = parse_response(raw)
+    assert(resp.is_ok())
+    match resp {
+        Ok(r) => {
+            assert(r.status == 201)
+            assert(r.reason == "Created")
+            assert(r.headers.get("content-type").unwrap_or("") == "text/plain")
+            assert(r.body == "created")
+        }
+        Err(e) => assert(false, e),
+    }
+}
+
+#[test]
+fn test_format_and_router_roundtrip() {
+    let raw_req = format_request("POST", "localhost", "/echo", "ping")
+    let parsed_req = parse_request(raw_req)
+    assert(parsed_req.is_ok())
+    match parsed_req {
+        Ok(req) => {
+            let resp = test_router(req)
+            let raw_resp = format_response(resp)
+            match parse_response(raw_resp) {
+                Ok(out) => {
+                    assert(out.status == 200)
+                    assert(out.body == "echo:ping")
+                }
+                Err(e) => assert(false, e),
+            }
+        }
+        Err(e) => assert(false, e),
+    }
+}
+
+#[test]
+fn test_not_found_and_bad_request() {
+    let nf = format_response(http_not_found("nope"))
+    assert(nf.contains("404 Not Found"))
+    assert(nf.contains("nope"))
+    let br = format_response(http_bad_request("bad"))
+    assert(br.contains("400 Bad Request"))
+    assert(parse_request("").is_err())
+}
