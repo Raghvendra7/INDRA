@@ -10,11 +10,17 @@ use std::process::{self, Command};
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: indra <init|add|fetch|run|check|build|fmt|test|doc|repl|lsp> [args...]");
+        print_help();
         process::exit(2);
     }
 
     match args[0].as_str() {
+        "help" | "--help" | "-h" => {
+            print_help();
+        }
+        "version" | "--version" | "-V" => {
+            println!("indra {}", env!("CARGO_PKG_VERSION"));
+        }
         "init" => {
             let Some(name) = args.get(1) else {
                 eprintln!("usage: indra init <project-name>");
@@ -117,6 +123,30 @@ fn main() {
             process::exit(2);
         }
     }
+}
+
+fn print_help() {
+    println!(
+        "IND-RA compiler & toolchain ({})
+
+Usage: indra <command> [args...]
+
+Commands:
+  init <name>                  Create a new IND-RA project
+  add <name> <path|--git url>  Add a path or git dependency to indra.toml
+  fetch                        Fetch dependencies and update indra.lock
+  run [file.ind] [args...]     Run via MIR interpreter (defaults to indra.toml entry)
+  build [file.ind] [-o out]    Compile to native binary via C11 + clang
+  check [--format=json] [file] Typecheck and report diagnostics
+  test [file.ind]              Run #[test] functions
+  fmt [--check] <file.ind>     Format IND-RA source
+  doc [file.ind]               Generate markdown documentation from /// and //@ comments
+  repl                         Start interactive REPL
+  lsp                          Start Language Server Protocol stdio server
+  help, --help                 Show this help message
+  version, --version           Print version",
+        env!("CARGO_PKG_VERSION")
+    );
 }
 
 fn cmd_run(path: &str, prog_args: &[String]) {
