@@ -16,14 +16,22 @@ pub fn run_stdio() {
 
 pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
     let mut docs: HashMap<String, String> = HashMap::new();
+    let mut workspace_root: Option<std::path::PathBuf> = None;
     while let Some(body) = read_message(reader)? {
         let method = extract_json_str(&body, "method");
         let id = extract_json_id(&body);
         match method.as_deref() {
             Some("initialize") => {
+                if let Some(root_uri) = extract_json_str(&body, "rootUri") {
+                    if let Some(path) = uri_to_path(&root_uri) {
+                        workspace_root = Some(path);
+                    }
+                } else if let Some(root_path) = extract_json_str(&body, "rootPath") {
+                    workspace_root = Some(std::path::PathBuf::from(root_path));
+                }
                 let id_str = id.unwrap_or_else(|| "null".to_string());
                 let resp = format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true}}}}}}"
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}}}}}}}}"
                 );
                 write_message(writer, &resp)?;
             }
@@ -69,6 +77,56 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                         .and_then(|src| find_definition(&uri, src, line, ch))
                         .unwrap_or_else(|| "null".to_string()),
                     _ => "null".to_string(),
+                };
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/documentSymbol") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = extract_json_str(&body, "uri")
+                    .and_then(|uri| {
+                        docs.get(&uri)
+                            .map(|src| collect_document_symbols(&uri, src))
+                    })
+                    .unwrap_or_else(|| "[]".to_string());
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("workspace/symbol") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let query = extract_json_str(&body, "query").unwrap_or_default();
+                let result = collect_workspace_symbols(&docs, workspace_root.as_deref(), &query);
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/hover") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = match (
+                    extract_json_str(&body, "uri"),
+                    extract_json_usize(&body, "line"),
+                    extract_json_usize(&body, "character"),
+                ) {
+                    (Some(uri), Some(line), Some(ch)) => docs
+                        .get(&uri)
+                        .and_then(|src| hover_at(&docs, src, line, ch))
+                        .unwrap_or_else(|| "null".to_string()),
+                    _ => "null".to_string(),
+                };
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/completion") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = match (
+                    extract_json_str(&body, "uri"),
+                    extract_json_usize(&body, "line"),
+                    extract_json_usize(&body, "character"),
+                ) {
+                    (Some(uri), Some(line), Some(ch)) => docs
+                        .get(&uri)
+                        .map(|src| complete_at(&docs, src, line, ch))
+                        .unwrap_or_else(|| "[]".to_string()),
+                    _ => "[]".to_string(),
                 };
                 let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
                 write_message(writer, &resp)?;
@@ -134,6 +192,459 @@ fn find_definition(uri: &str, src: &str, line0: usize, char0: usize) -> Option<S
         }
     }
     None
+}
+
+fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
+    uri.strip_prefix("file://").map(std::path::PathBuf::from)
+}
+
+fn format_lsp_range(sp: Span) -> String {
+    let sl = sp.start.line.saturating_sub(1);
+    let sc = sp.start.col.saturating_sub(1);
+    let el = sp.end.line.saturating_sub(1);
+    let ec = sp.end.col.saturating_sub(1);
+    format!(
+        "{{\"start\":{{\"line\":{sl},\"character\":{sc}}},\"end\":{{\"line\":{el},\"character\":{ec}}}}}"
+    )
+}
+
+fn symbol_entries_for_src(uri: &str, src: &str, query_lower: &str) -> Vec<String> {
+    let Ok(prog) = ind_syntax::parse(src) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in &prog.items {
+        let mut push_sym = |name: &str, kind: u32, sp: Span| {
+            if query_lower.is_empty() || name.to_lowercase().contains(query_lower) {
+                out.push(format!(
+                    "{{\"name\":\"{}\",\"kind\":{kind},\"location\":{{\"uri\":\"{}\",\"range\":{}}}}}",
+                    escape_json(name),
+                    escape_json(uri),
+                    format_lsp_range(sp)
+                ));
+            }
+        };
+        match item {
+            Item::Fn(f) => push_sym(&f.name, 12, f.name_span),
+            Item::Struct(s) => push_sym(&s.name, 23, s.span),
+            Item::Enum(e) => push_sym(&e.name, 10, e.span),
+            Item::Trait(t) => push_sym(&t.name, 11, t.span),
+            Item::Impl(imp) => {
+                for m in &imp.methods {
+                    let full = format!("{}.{}", imp.target, m.name);
+                    push_sym(&full, 6, m.name_span);
+                }
+            }
+            Item::Import(_) => {}
+        }
+    }
+    out
+}
+
+fn collect_document_symbols(uri: &str, src: &str) -> String {
+    format!("[{}]", symbol_entries_for_src(uri, src, "").join(","))
+}
+
+fn collect_ind_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.starts_with('.') || name == "target" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_ind_files(&path, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("ind") {
+            out.push(path);
+        }
+    }
+}
+
+fn collect_workspace_symbols(
+    docs: &HashMap<String, String>,
+    workspace_root: Option<&std::path::Path>,
+    query: &str,
+) -> String {
+    let q = query.to_lowercase();
+    let mut entries = Vec::new();
+    let mut seen_uris = std::collections::HashSet::new();
+    for (uri, src) in docs {
+        seen_uris.insert(uri.clone());
+        entries.extend(symbol_entries_for_src(uri, src, &q));
+    }
+    if let Some(root) = workspace_root {
+        let mut files = Vec::new();
+        collect_ind_files(root, &mut files);
+        for file in files {
+            let uri = format!("file://{}", file.display());
+            if seen_uris.contains(&uri) {
+                continue;
+            }
+            if let Ok(src) = std::fs::read_to_string(&file) {
+                entries.extend(symbol_entries_for_src(&uri, &src, &q));
+            }
+        }
+    }
+    format!("[{}]", entries.join(","))
+}
+
+fn word_at(src: &str, line0: usize, char0: usize) -> Option<String> {
+    let target_line = src.lines().nth(line0)?;
+    let chars: Vec<char> = target_line.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let idx = char0.min(chars.len().saturating_sub(1));
+    let mut start = idx;
+    while start > 0 && is_ident_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx;
+    while end < chars.len() && is_ident_char(chars[end]) {
+        end += 1;
+    }
+    if start == end {
+        None
+    } else {
+        Some(chars[start..end].iter().collect())
+    }
+}
+
+fn format_type_expr(ty: &ind_syntax::ast::TypeExpr) -> String {
+    match ty {
+        ind_syntax::ast::TypeExpr::Named {
+            name: n,
+            args,
+            span: _,
+        } => {
+            if args.is_empty() {
+                n.clone()
+            } else {
+                let inner: Vec<String> = args.iter().map(format_type_expr).collect();
+                format!("{n}<{}>", inner.join(", "))
+            }
+        }
+        ind_syntax::ast::TypeExpr::Fn {
+            params,
+            ret,
+            span: _,
+        } => {
+            let ps: Vec<String> = params.iter().map(format_type_expr).collect();
+            format!("fn({}): {}", ps.join(", "), format_type_expr(ret))
+        }
+        ind_syntax::ast::TypeExpr::Unit(_) => "()".to_string(),
+    }
+}
+
+fn leading_doc_comments(src: &str, line1: usize) -> String {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut idx = line1.saturating_sub(1);
+    let mut docs = Vec::new();
+    while idx > 0 {
+        idx -= 1;
+        let trimmed = lines[idx].trim();
+        if let Some(doc) = trimmed.strip_prefix("///") {
+            docs.push(doc.trim().to_string());
+        } else if let Some(ann) = trimmed.strip_prefix("//@") {
+            docs.push(format!("`@{}`", ann.trim()));
+        } else {
+            break;
+        }
+    }
+    docs.reverse();
+    docs.join("\n")
+}
+
+fn item_signature_in_src(src: &str, ident: &str) -> Option<String> {
+    let prog = ind_syntax::parse(src).ok()?;
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) if f.name == ident => {
+                let params: Vec<String> = f
+                    .params
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)))
+                    .collect();
+                let ret = f
+                    .ret_type
+                    .as_ref()
+                    .map(|r| format!(": {}", format_type_expr(r)))
+                    .unwrap_or_default();
+                let sig = format!("fn {}({}){ret}", f.name, params.join(", "));
+                let doc = leading_doc_comments(src, f.span.start.line);
+                return Some(if doc.is_empty() {
+                    format!("```indra\n{sig}\n```")
+                } else {
+                    format!("```indra\n{sig}\n```\n\n{doc}")
+                });
+            }
+            Item::Struct(s) if s.name == ident => {
+                let fields: Vec<String> = s
+                    .fields
+                    .iter()
+                    .map(|f| format!("{}: {}", f.name, format_type_expr(&f.ty)))
+                    .collect();
+                let sig = format!("struct {} {{ {} }}", s.name, fields.join(", "));
+                let doc = leading_doc_comments(src, s.span.start.line);
+                return Some(if doc.is_empty() {
+                    format!("```indra\n{sig}\n```")
+                } else {
+                    format!("```indra\n{sig}\n```\n\n{doc}")
+                });
+            }
+            Item::Enum(e) if e.name == ident => {
+                let vars: Vec<String> = e.variants.iter().map(|v| v.name.clone()).collect();
+                return Some(format!(
+                    "```indra\nenum {} {{ {} }}\n```",
+                    e.name,
+                    vars.join(", ")
+                ));
+            }
+            Item::Trait(t) if t.name == ident => {
+                return Some(format!("```indra\ntrait {}\n```", t.name));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn builtin_hover(ident: &str) -> Option<&'static str> {
+    match ident {
+        "print" => Some("```indra\nfn print(value: T)\n```\nPrint a value followed by a newline."),
+        "len" => Some("```indra\nfn len(x: String | List<T> | Map<K, V> | Set<T>): Int\n```"),
+        "assert" => Some("```indra\nfn assert(cond: Bool, msg?: String)\n```"),
+        "read_file" => Some("```indra\nfn read_file(path: String): Result<String, String>\n```"),
+        "write_file" => Some(
+            "```indra\nfn write_file(path: String, content: String): Result<Unit, String>\n```",
+        ),
+        "tcp_listen" => {
+            Some("```indra\nfn tcp_listen(addr: String): Result<TcpListener, String>\n```")
+        }
+        "tcp_connect" => {
+            Some("```indra\nfn tcp_connect(addr: String): Result<TcpStream, String>\n```")
+        }
+        "spawn" => Some("```indra\nfn spawn(f: fn(): T): Task<T>\n```"),
+        "parse_int" => Some("```indra\nfn parse_int(s: String): Result<Int, String>\n```"),
+        "parse_float" => Some("```indra\nfn parse_float(s: String): Result<Float, String>\n```"),
+        "env_var" => Some("```indra\nfn env_var(name: String): Option<String>\n```"),
+        "json_get" => {
+            Some("```indra\nfn json_get(json: String, key: String): Result<String, String>\n```")
+        }
+        _ => None,
+    }
+}
+
+fn hover_at(
+    docs: &HashMap<String, String>,
+    src: &str,
+    line0: usize,
+    char0: usize,
+) -> Option<String> {
+    let ident = word_at(src, line0, char0)?;
+    let markdown = item_signature_in_src(src, &ident)
+        .or_else(|| docs.values().find_map(|d| item_signature_in_src(d, &ident)))
+        .or_else(|| line_fallback_signature(src, &ident))
+        .or_else(|| builtin_hover(&ident).map(str::to_string))?;
+    Some(format!(
+        "{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"{}\"}}}}",
+        escape_json(&markdown)
+    ))
+}
+
+fn line_fallback_signature(src: &str, ident: &str) -> Option<String> {
+    for (idx, line) in src.lines().enumerate() {
+        let trimmed = line.trim();
+        for kw in ["fn ", "struct ", "enum ", "trait "] {
+            if let Some(rest) = trimmed.strip_prefix(kw) {
+                let name: String = rest.chars().take_while(|c| is_ident_char(*c)).collect();
+                if name == ident {
+                    let sig = trimmed.split('{').next().unwrap_or(trimmed).trim();
+                    let doc = leading_doc_comments(src, idx + 1);
+                    return Some(if doc.is_empty() {
+                        format!("```indra\n{sig}\n```")
+                    } else {
+                        format!("```indra\n{sig}\n```\n\n{doc}")
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn complete_at(docs: &HashMap<String, String>, src: &str, line0: usize, char0: usize) -> String {
+    let line_str = src.lines().nth(line0).unwrap_or("");
+    let chars: Vec<char> = line_str.chars().collect();
+    let cursor = char0.min(chars.len());
+    let mut start = cursor;
+    while start > 0 && is_ident_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let prefix: String = chars[start..cursor].iter().collect();
+    let is_dot = start > 0 && chars[start - 1] == '.';
+
+    let mut items: Vec<(String, u32, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if is_dot {
+        for m in [
+            "len",
+            "push",
+            "map",
+            "filter",
+            "fold",
+            "any",
+            "all",
+            "find",
+            "join",
+            "reverse",
+            "sort",
+            "slice",
+            "trim",
+            "split",
+            "lines",
+            "contains",
+            "starts_with",
+            "ends_with",
+            "replace",
+            "to_upper",
+            "to_lower",
+            "chars",
+            "substring",
+            "index_of",
+            "repeat",
+            "is_some",
+            "is_none",
+            "is_ok",
+            "is_err",
+            "unwrap_or",
+            "and_then",
+            "set",
+            "get",
+            "keys",
+            "insert",
+            "remove",
+            "to_list",
+            "send",
+            "recv",
+            "accept",
+            "port",
+            "read",
+            "write",
+            "close",
+            "new",
+        ] {
+            if m.starts_with(&prefix) && seen.insert(m.to_string()) {
+                items.push((m.to_string(), 2, "method".to_string()));
+            }
+        }
+    } else {
+        for doc_src in std::iter::once(src).chain(docs.values().map(String::as_str)) {
+            if let Ok(prog) = ind_syntax::parse(doc_src) {
+                for item in &prog.items {
+                    let entry = match item {
+                        Item::Fn(f) => Some((f.name.clone(), 3, "fn".to_string())),
+                        Item::Struct(s) => Some((s.name.clone(), 22, "struct".to_string())),
+                        Item::Enum(e) => Some((e.name.clone(), 13, "enum".to_string())),
+                        Item::Trait(t) => Some((t.name.clone(), 8, "trait".to_string())),
+                        _ => None,
+                    };
+                    if let Some((name, kind, detail)) = entry {
+                        if name.starts_with(&prefix) && seen.insert(name.clone()) {
+                            items.push((name, kind, detail));
+                        }
+                    }
+                }
+            } else {
+                for line in doc_src.lines() {
+                    let trimmed = line.trim();
+                    for (kw, kind, detail) in [
+                        ("fn ", 3u32, "fn"),
+                        ("struct ", 22, "struct"),
+                        ("enum ", 13, "enum"),
+                        ("trait ", 8, "trait"),
+                    ] {
+                        if let Some(rest) = trimmed.strip_prefix(kw) {
+                            let name: String =
+                                rest.chars().take_while(|c| is_ident_char(*c)).collect();
+                            if !name.is_empty()
+                                && name.starts_with(&prefix)
+                                && seen.insert(name.clone())
+                            {
+                                items.push((name, kind, detail.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for b in [
+            "print",
+            "len",
+            "assert",
+            "read_stdin",
+            "read_file",
+            "write_file",
+            "append_file",
+            "remove_file",
+            "create_dir",
+            "file_exists",
+            "list_dir",
+            "exec",
+            "exit",
+            "now_ms",
+            "sleep_ms",
+            "abs",
+            "min",
+            "max",
+            "parse_int",
+            "parse_float",
+            "int_to_float",
+            "float_to_int",
+            "env_var",
+            "json_get",
+            "tcp_listen",
+            "tcp_connect",
+            "spawn",
+            "Map",
+            "Set",
+            "Channel",
+            "Option",
+            "Result",
+            "Some",
+            "None",
+            "Ok",
+            "Err",
+        ] {
+            if b.starts_with(&prefix) && seen.insert(b.to_string()) {
+                items.push((b.to_string(), 3, "builtin".to_string()));
+            }
+        }
+        for kw in [
+            "fn", "let", "mut", "if", "else", "match", "while", "for", "loop", "break", "continue",
+            "return", "struct", "enum", "trait", "impl", "import", "defer",
+        ] {
+            if kw.starts_with(&prefix) && seen.insert(kw.to_string()) {
+                items.push((kw.to_string(), 14, "keyword".to_string()));
+            }
+        }
+    }
+
+    let json_items: Vec<String> = items
+        .into_iter()
+        .map(|(label, kind, detail)| {
+            format!(
+                "{{\"label\":\"{}\",\"kind\":{kind},\"detail\":\"{}\"}}",
+                escape_json(&label),
+                escape_json(&detail)
+            )
+        })
+        .collect();
+    format!("[{}]", json_items.join(","))
 }
 
 fn is_ident_char(c: char) -> bool {
@@ -322,5 +833,52 @@ mod tests {
         let text = String::from_utf8(out).expect("utf8");
         assert!(text.contains("\"newText\""));
         assert!(text.contains("\"line\":0,\"character\":3"));
+    }
+
+    #[test]
+    fn lsp_document_and_workspace_symbols() {
+        let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///app.ind","text":"struct User { name: String }\nfn greet(u: User): String { u.name }"}}}"#;
+        let doc_sym = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///app.ind"}}}"#;
+        let ws_sym =
+            r#"{"jsonrpc":"2.0","id":3,"method":"workspace/symbol","params":{"query":"gre"}}"#;
+        let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+        let input = format!(
+            "{}{}{}{}",
+            frame(open),
+            frame(doc_sym),
+            frame(ws_sym),
+            frame(exit)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"name\":\"User\",\"kind\":23"));
+        assert!(text.contains("\"name\":\"greet\",\"kind\":12"));
+    }
+
+    #[test]
+    fn lsp_hover_and_completion() {
+        let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///hover.ind","text":"/// Add one.\nfn inc(x: Int): Int { x + 1 }\nfn main() {\n    let s = \"hi\"\n    s.tr\n    in\n}"}}}"#;
+        let hover_req = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///hover.ind"},"position":{"line":1,"character":4}}}"#;
+        let dot_comp = r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///hover.ind"},"position":{"line":4,"character":8}}}"#;
+        let id_comp = r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///hover.ind"},"position":{"line":5,"character":6}}}"#;
+        let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+        let input = format!(
+            "{}{}{}{}{}",
+            frame(open),
+            frame(hover_req),
+            frame(dot_comp),
+            frame(id_comp),
+            frame(exit)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("fn inc(x: Int): Int"));
+        assert!(text.contains("Add one."));
+        assert!(text.contains("\"label\":\"trim\""));
+        assert!(text.contains("\"label\":\"inc\""));
     }
 }
