@@ -59,14 +59,14 @@ impl<'a> MirCodegen<'a> {
             Type::Unit => "void".to_string(),
             Type::List(_) => "IndList".to_string(),
             Type::Map(_, _) => "IndMap".to_string(),
+            Type::Fn(_, _) => "IndClosure".to_string(),
             Type::Option(_) | Type::Result(_, _) => mangle_type(ty),
             Type::Struct(n) => format!("IndStruct_{n}"),
             Type::Enum(n) => format!("IndEnum_{n}"),
             Type::Unknown
             | Type::GenericStruct(_, _)
             | Type::GenericEnum(_, _)
-            | Type::Param(_)
-            | Type::Fn(_, _) => "int64_t".to_string(),
+            | Type::Param(_) => "int64_t".to_string(),
         }
     }
 
@@ -160,16 +160,53 @@ impl<'a> MirCodegen<'a> {
         for f in &self.program.functions {
             let cname = c_fn_name(&f.name);
             let ret_str = self.c_type(&f.ret);
-            let params_str = if f.params.is_empty() {
-                "void".to_string()
+            if f.name.starts_with("__closure_") {
+                if f.capture_count > 0 {
+                    let _ = writeln!(out, "typedef struct {{");
+                    for (i, (_, cap_ty)) in f.params[..f.capture_count].iter().enumerate() {
+                        let _ = writeln!(out, "    {} c{i};", self.c_field_type(cap_ty));
+                    }
+                    let _ = writeln!(out, "}} IndEnv_{cname};");
+                    let _ = writeln!(out, "static void ind_drop_env_{cname}(void* _env) {{");
+                    let _ = writeln!(out, "    IndEnv_{cname}* env = (IndEnv_{cname}*)_env;");
+                    for (i, (_, cap_ty)) in f.params[..f.capture_count].iter().enumerate() {
+                        match cap_ty {
+                            Type::String => {
+                                let _ = writeln!(out, "    ind_str_release(env->c{i});");
+                            }
+                            Type::List(_) => {
+                                let _ = writeln!(out, "    ind_list_release(env->c{i});");
+                            }
+                            Type::Map(_, _) => {
+                                let _ = writeln!(out, "    ind_map_release(env->c{i});");
+                            }
+                            Type::Fn(_, _) => {
+                                let _ = writeln!(out, "    ind_closure_release(env->c{i});");
+                            }
+                            _ => {}
+                        }
+                    }
+                    let _ = writeln!(out, "    free(env);");
+                    let _ = writeln!(out, "}}");
+                }
+                let user_params = &f.params[f.capture_count..];
+                let mut params_str = "void* _env".to_string();
+                for (id, t) in user_params {
+                    params_str.push_str(&format!(", {} {}", self.c_type(t), local_name(*id)));
+                }
+                let _ = writeln!(out, "static {ret_str} {cname}({params_str});");
             } else {
-                f.params
-                    .iter()
-                    .map(|(id, t)| format!("{} {}", self.c_type(t), local_name(*id)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            let _ = writeln!(out, "static {ret_str} {cname}({params_str});");
+                let params_str = if f.params.is_empty() {
+                    "void".to_string()
+                } else {
+                    f.params
+                        .iter()
+                        .map(|(id, t)| format!("{} {}", self.c_type(t), local_name(*id)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let _ = writeln!(out, "static {ret_str} {cname}({params_str});");
+            }
         }
         out.push('\n');
 
@@ -186,7 +223,15 @@ impl<'a> MirCodegen<'a> {
     fn emit_fn(&self, out: &mut String, f: &MirFn) -> Result<(), String> {
         let cname = c_fn_name(&f.name);
         let ret_str = self.c_type(&f.ret);
-        let params_str = if f.params.is_empty() {
+        let is_closure = f.name.starts_with("__closure_");
+        let params_str = if is_closure {
+            let user_params = &f.params[f.capture_count..];
+            let mut s = "void* _env".to_string();
+            for (id, t) in user_params {
+                s.push_str(&format!(", {} {}", self.c_type(t), local_name(*id)));
+            }
+            s
+        } else if f.params.is_empty() {
             "void".to_string()
         } else {
             f.params
@@ -196,6 +241,21 @@ impl<'a> MirCodegen<'a> {
                 .join(", ")
         };
         let _ = writeln!(out, "static {ret_str} {cname}({params_str}) {{");
+
+        if is_closure && f.capture_count > 0 {
+            let _ = writeln!(out, "    (void)_env;");
+            let _ = writeln!(out, "    IndEnv_{cname}* _cap_env = (IndEnv_{cname}*)_env;");
+            for (i, (id, t)) in f.params[..f.capture_count].iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "    {} {} = _cap_env->c{i};",
+                    self.c_type(t),
+                    local_name(*id)
+                );
+            }
+        } else if is_closure {
+            let _ = writeln!(out, "    (void)_env;");
+        }
 
         let param_ids: Vec<LocalId> = f.params.iter().map(|(id, _)| *id).collect();
         for local in &f.locals {
@@ -271,6 +331,47 @@ impl<'a> MirCodegen<'a> {
                     );
                 }
             }
+            MirStmt::Assign(id, Rvalue::MakeClosure { func, captures }) => {
+                let lname = local_name(*id);
+                let cname = c_fn_name(func);
+                if captures.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "    {lname} = ind_closure_new((void*){cname}, NULL, NULL);"
+                    );
+                } else {
+                    let _ = writeln!(out, "    {{");
+                    let _ = writeln!(
+                        out,
+                        "        IndEnv_{cname}* _env = (IndEnv_{cname}*)malloc(sizeof(IndEnv_{cname}));"
+                    );
+                    let _ = writeln!(out, "        if (!_env) ind_panic(\"out of memory\");");
+                    for (i, (op, ty)) in captures.iter().enumerate() {
+                        let val_str = emit_op(op);
+                        let _ = writeln!(out, "        _env->c{i} = {val_str};");
+                        match ty {
+                            Type::String => {
+                                let _ = writeln!(out, "        ind_str_retain(_env->c{i});");
+                            }
+                            Type::List(_) => {
+                                let _ = writeln!(out, "        ind_list_retain(_env->c{i});");
+                            }
+                            Type::Map(_, _) => {
+                                let _ = writeln!(out, "        ind_map_retain(_env->c{i});");
+                            }
+                            Type::Fn(_, _) => {
+                                let _ = writeln!(out, "        ind_closure_retain(_env->c{i});");
+                            }
+                            _ => {}
+                        }
+                    }
+                    let _ = writeln!(
+                        out,
+                        "        {lname} = ind_closure_new((void*){cname}, _env, ind_drop_env_{cname});"
+                    );
+                    let _ = writeln!(out, "    }}");
+                }
+            }
             MirStmt::Assign(id, Rvalue::MapNew { key_ty, val_ty }) => {
                 let lname = local_name(*id);
                 let kcty = self.c_type(key_ty);
@@ -308,6 +409,32 @@ impl<'a> MirCodegen<'a> {
                 }
                 let rhs = self.emit_rvalue(out, f, rval, lty)?;
                 let _ = writeln!(out, "    {lname} = {rhs};");
+            }
+            MirStmt::CallClosure {
+                dst,
+                callee,
+                args,
+                ret_ty,
+            } => {
+                let c_op = emit_op(callee);
+                let ret_str = self.c_type(ret_ty);
+                let mut fn_sig_params = "void*".to_string();
+                let mut call_args = format!("({c_op})->env");
+                for (op, ty) in args {
+                    fn_sig_params.push_str(&format!(", {}", self.c_type(ty)));
+                    call_args.push_str(&format!(", {}", emit_op(op)));
+                }
+                let call_expr =
+                    format!("(({ret_str} (*)({fn_sig_params}))({c_op})->fn)({call_args})");
+                if let Some(d) = dst {
+                    if *ret_ty != Type::Unit {
+                        let _ = writeln!(out, "    {} = {call_expr};", local_name(*d));
+                    } else {
+                        let _ = writeln!(out, "    {call_expr};");
+                    }
+                } else {
+                    let _ = writeln!(out, "    {call_expr};");
+                }
             }
             MirStmt::Call { dst, callee, args } => match callee.as_str() {
                 "args" => {
@@ -420,6 +547,9 @@ impl<'a> MirCodegen<'a> {
                     Type::Map(_, _) => {
                         let _ = writeln!(out, "    ind_map_retain({lname});");
                     }
+                    Type::Fn(_, _) => {
+                        let _ = writeln!(out, "    ind_closure_retain({lname});");
+                    }
                     _ => {}
                 }
             }
@@ -434,6 +564,9 @@ impl<'a> MirCodegen<'a> {
                     }
                     Type::Map(_, _) => {
                         let _ = writeln!(out, "    ind_map_release({lname});");
+                    }
+                    Type::Fn(_, _) => {
+                        let _ = writeln!(out, "    ind_closure_release({lname});");
                     }
                     _ => {}
                 }
@@ -572,7 +705,8 @@ impl<'a> MirCodegen<'a> {
             Rvalue::ListNew { .. }
             | Rvalue::MapNew { .. }
             | Rvalue::MapGet { .. }
-            | Rvalue::MapContains { .. } => unreachable!("handled in emit_stmt"),
+            | Rvalue::MapContains { .. }
+            | Rvalue::MakeClosure { .. } => unreachable!("handled in emit_stmt"),
             Rvalue::MapLen(base) => format!("((int64_t)({})->len)", emit_op(base)),
             Rvalue::MapKeys { base, .. } => format!("ind_map_keys({})", emit_op(base)),
             Rvalue::ListIndex { base, index } => {
@@ -949,6 +1083,35 @@ static IndList ind_map_keys(IndMap m) {
         ind_list_push(l, m->keys + i * m->key_size);
     }
     return l;
+}
+
+typedef struct {
+    int64_t rc;
+    void* fn;
+    void* env;
+    void (*drop_env)(void*);
+} IndClosureObj;
+typedef IndClosureObj* IndClosure;
+
+static IndClosure ind_closure_new(void* fn, void* env, void (*drop_env)(void*)) {
+    IndClosure c = (IndClosure)malloc(sizeof(IndClosureObj));
+    if (!c) ind_panic("out of memory");
+    c->rc = 1;
+    c->fn = fn;
+    c->env = env;
+    c->drop_env = drop_env;
+    return c;
+}
+
+static void ind_closure_retain(IndClosure c) {
+    if (c) c->rc++;
+}
+
+static void ind_closure_release(IndClosure c) {
+    if (c && --c->rc == 0) {
+        if (c->drop_env && c->env) c->drop_env(c->env);
+        free(c);
+    }
 }
 
 "#;

@@ -160,6 +160,20 @@ fn format_enum(out: &mut String, e: &EnumDef) {
 fn format_type(out: &mut String, ty: &TypeExpr) {
     match ty {
         TypeExpr::Unit(_) => out.push_str("()"),
+        TypeExpr::Fn { params, ret, .. } => {
+            out.push_str("fn(");
+            for (i, p) in params.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                format_type(out, p);
+            }
+            out.push(')');
+            if !matches!(ret.as_ref(), TypeExpr::Unit(_)) {
+                out.push_str(": ");
+                format_type(out, ret);
+            }
+        }
         TypeExpr::Named { name, args, .. } => {
             out.push_str(name);
             if !args.is_empty() {

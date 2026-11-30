@@ -1,0 +1,38 @@
+fn apply(f: fn(Int): Int, x: Int): Int {
+    f(x)
+}
+
+fn make_adder(base: Int): fn(Int): Int {
+    |x: Int| x + base
+}
+
+fn double(x: Int): Int {
+    x * 2
+}
+
+fn main() {
+    let add_one = |x: Int| x + 1
+    print(add_one(41))
+
+    let offset = 10
+    let prefix = "val="
+    let fmt_offset = |x: Int| "{prefix}{x + offset}"
+    print(fmt_offset(5))
+
+    print(apply(|x: Int| x * 3, 7))
+    print(apply(double, 8))
+
+    let add5 = make_adder(5)
+    print(add5(12))
+    print(make_adder(100)(23))
+
+    let answer = || 42
+    print(answer())
+
+    let nums = [1, 2, 3, 4]
+    let mapped = nums.map(add5)
+    let is_big = |n: Int| n > 7
+    let filtered = mapped.filter(is_big)
+    let sum_fn = |acc: Int, n: Int| acc + n
+    print(filtered.fold(0, sum_fn))
+}

@@ -65,6 +65,7 @@ struct ProgramLowerer {
     generic_fns: HashMap<String, GenericFnDef>,
     instantiated_fn_names: RefCell<HashSet<String>>,
     extra_fns: RefCell<Vec<MirFn>>,
+    next_closure_id: RefCell<usize>,
 }
 
 impl ProgramLowerer {
@@ -84,6 +85,7 @@ impl ProgramLowerer {
             generic_fns: HashMap::new(),
             instantiated_fn_names: RefCell::new(HashSet::new()),
             extra_fns: RefCell::new(Vec::new()),
+            next_closure_id: RefCell::new(0),
         }
     }
 
@@ -133,6 +135,10 @@ impl ProgramLowerer {
     fn resolve_type(&self, te: &TypeExpr) -> Type {
         match te {
             TypeExpr::Unit(_) => Type::Unit,
+            TypeExpr::Fn { params, ret, .. } => Type::Fn(
+                params.iter().map(|p| self.resolve_type(p)).collect(),
+                Box::new(self.resolve_type(ret)),
+            ),
             TypeExpr::Named { name, args, .. } => match name.as_str() {
                 "Int" => Type::Int,
                 "Float" => Type::Float,
@@ -353,21 +359,7 @@ impl ProgramLowerer {
         param_tys: Vec<Type>,
         ret_ty: Type,
     ) -> Result<MirFn, String> {
-        let mut fl = FnLowerer {
-            prog: self,
-            ret_ty: ret_ty.clone(),
-            locals: Vec::new(),
-            blocks: Vec::new(),
-            current_bb: BlockId(0),
-            terminated: false,
-            scopes: vec![HashMap::new()],
-            rc_scopes: vec![Vec::new()],
-            defer_scopes: vec![Vec::new()],
-            loop_stack: Vec::new(),
-        };
-
-        let entry = fl.new_block();
-        fl.current_bb = entry;
+        let mut fl = FnLowerer::new(self, ret_ty.clone());
 
         let mut params = Vec::with_capacity(f.params.len());
         for (p, ty) in f.params.iter().zip(param_tys.iter()) {
@@ -401,6 +393,7 @@ impl ProgramLowerer {
         Ok(MirFn {
             name: fn_name,
             params,
+            capture_count: 0,
             ret: ret_ty,
             locals: fl.locals,
             blocks: fl.blocks,
@@ -422,6 +415,24 @@ struct FnLowerer<'a> {
 }
 
 impl<'a> FnLowerer<'a> {
+    fn new(prog: &'a ProgramLowerer, ret_ty: Type) -> Self {
+        let mut fl = Self {
+            prog,
+            ret_ty,
+            locals: Vec::new(),
+            blocks: Vec::new(),
+            current_bb: BlockId(0),
+            terminated: false,
+            scopes: vec![HashMap::new()],
+            rc_scopes: vec![Vec::new()],
+            defer_scopes: vec![Vec::new()],
+            loop_stack: Vec::new(),
+        };
+        let entry = fl.new_block();
+        fl.current_bb = entry;
+        fl
+    }
+
     fn new_block(&mut self) -> BlockId {
         let id = BlockId(self.blocks.len());
         self.blocks.push(BasicBlock {
@@ -892,6 +903,9 @@ impl<'a> FnLowerer<'a> {
                         .assign_to_new_local(Rvalue::OptionNone(opt_ty.clone()), opt_ty.clone());
                     return Ok((Operand::Copy(id), opt_ty));
                 }
+                if let Some((param_tys, ret_ty)) = self.prog.fn_sigs.get(name).cloned() {
+                    return self.wrap_fn_as_closure(name, &param_tys, &ret_ty);
+                }
                 Err(format!("unknown identifier `{name}` in MIR lowering"))
             }
             Expr::String(parts, _) => {
@@ -1251,8 +1265,142 @@ impl<'a> FnLowerer<'a> {
             Expr::Match {
                 scrutinee, arms, ..
             } => self.lower_match(scrutinee, arms, expected),
-            Expr::Lambda { .. } => Err("lambdas must be passed to `map` or `filter`".to_string()),
+            Expr::Lambda { params, body, .. } => self.lower_lambda(params, body),
         }
+    }
+
+    fn lower_lambda(&mut self, params: &[Param], body: &Expr) -> Result<(Operand, Type), String> {
+        let mut bound: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+        let mut free_names = Vec::new();
+        let mut seen = HashSet::new();
+        collect_free_vars_expr(body, &mut bound, &mut seen, &mut free_names);
+
+        let mut captures: Vec<(String, LocalId, Type)> = Vec::new();
+        for fname in free_names {
+            if let Some((id, ty)) = self.lookup_var(&fname) {
+                captures.push((fname, id, ty));
+            }
+        }
+
+        let cid = {
+            let mut c = self.prog.next_closure_id.borrow_mut();
+            let id = *c;
+            *c += 1;
+            id
+        };
+        let cname = format!("__closure_{cid}");
+
+        let mut cl = FnLowerer::new(self.prog, Type::Unknown);
+        let mut cl_params = Vec::with_capacity(captures.len() + params.len());
+        for (cap_name, _, cap_ty) in &captures {
+            let pid = cl.alloc_local(Some(cap_name.clone()), cap_ty.clone());
+            cl.define_var(cap_name.clone(), pid, cap_ty.clone(), false);
+            cl_params.push((pid, cap_ty.clone()));
+        }
+        let mut user_param_tys = Vec::with_capacity(params.len());
+        for p in params {
+            let pty = self.prog.resolve_type(&p.ty);
+            let pid = cl.alloc_local(Some(p.name.clone()), pty.clone());
+            cl.define_var(p.name.clone(), pid, pty.clone(), false);
+            cl_params.push((pid, pty.clone()));
+            user_param_tys.push(pty);
+        }
+
+        let (ret_op, ret_ty) = cl.lower_expr(body, None)?;
+        cl.ret_ty = ret_ty.clone();
+        if !cl.terminated {
+            if ret_ty == Type::Unit {
+                cl.emit_release_all_scopes(None);
+                cl.terminate(Terminator::Return(None));
+            } else {
+                if let Operand::Copy(id) = &ret_op {
+                    if is_refcounted(&ret_ty) {
+                        cl.push_stmt(MirStmt::Retain(*id));
+                    }
+                }
+                cl.emit_release_all_scopes(None);
+                cl.terminate(Terminator::Return(Some(ret_op)));
+            }
+        }
+
+        self.prog.extra_fns.borrow_mut().push(MirFn {
+            name: cname.clone(),
+            params: cl_params,
+            capture_count: captures.len(),
+            ret: ret_ty.clone(),
+            locals: cl.locals,
+            blocks: cl.blocks,
+        });
+
+        let fn_ty = Type::Fn(user_param_tys, Box::new(ret_ty));
+        let cap_ops: Vec<(Operand, Type)> = captures
+            .into_iter()
+            .map(|(_, id, ty)| (Operand::Copy(id), ty))
+            .collect();
+        let id = self.assign_to_new_local(
+            Rvalue::MakeClosure {
+                func: cname,
+                captures: cap_ops,
+            },
+            fn_ty.clone(),
+        );
+        Ok((Operand::Copy(id), fn_ty))
+    }
+
+    fn wrap_fn_as_closure(
+        &mut self,
+        fn_name: &str,
+        param_tys: &[Type],
+        ret_ty: &Type,
+    ) -> Result<(Operand, Type), String> {
+        let cid = {
+            let mut c = self.prog.next_closure_id.borrow_mut();
+            let id = *c;
+            *c += 1;
+            id
+        };
+        let cname = format!("__closure_{cid}");
+        let mut cl = FnLowerer::new(self.prog, ret_ty.clone());
+        let mut cl_params = Vec::with_capacity(param_tys.len());
+        let mut arg_ops = Vec::with_capacity(param_tys.len());
+        for (i, pty) in param_tys.iter().enumerate() {
+            let pid = cl.alloc_local(Some(format!("_p{i}")), pty.clone());
+            cl_params.push((pid, pty.clone()));
+            arg_ops.push(Operand::Copy(pid));
+        }
+        if *ret_ty == Type::Unit {
+            cl.push_stmt(MirStmt::Call {
+                dst: None,
+                callee: fn_name.to_string(),
+                args: arg_ops,
+            });
+            cl.terminate(Terminator::Return(None));
+        } else {
+            let res_id = cl.alloc_local(None, ret_ty.clone());
+            cl.push_stmt(MirStmt::Call {
+                dst: Some(res_id),
+                callee: fn_name.to_string(),
+                args: arg_ops,
+            });
+            cl.terminate(Terminator::Return(Some(Operand::Copy(res_id))));
+        }
+        self.prog.extra_fns.borrow_mut().push(MirFn {
+            name: cname.clone(),
+            params: cl_params,
+            capture_count: 0,
+            ret: ret_ty.clone(),
+            locals: cl.locals,
+            blocks: cl.blocks,
+        });
+        let fn_ty = Type::Fn(param_tys.to_vec(), Box::new(ret_ty.clone()));
+        let id = self.assign_to_new_local(
+            Rvalue::MakeClosure {
+                func: cname,
+                captures: Vec::new(),
+            },
+            fn_ty.clone(),
+        );
+        Ok((Operand::Copy(id), fn_ty))
     }
 
     fn lower_call(
@@ -1438,6 +1586,18 @@ impl<'a> FnLowerer<'a> {
                     Ok((Operand::Copy(id), ty))
                 }
                 _ => {
+                    if let Some((callee_id, Type::Fn(param_tys, ret_ty))) = self.lookup_var(name) {
+                        let mut typed_args = Vec::with_capacity(args.len());
+                        for (i, arg) in args.iter().enumerate() {
+                            let (op, aty) = self.lower_expr(arg, param_tys.get(i))?;
+                            typed_args.push((op, param_tys.get(i).cloned().unwrap_or(aty)));
+                        }
+                        return self.emit_closure_call(
+                            Operand::Copy(callee_id),
+                            typed_args,
+                            *ret_ty,
+                        );
+                    }
                     if let Some((fdef, raw_params, raw_ret)) =
                         self.prog.generic_fns.get(name).cloned()
                     {
@@ -1750,13 +1910,23 @@ impl<'a> FnLowerer<'a> {
                         Ok((Operand::Unit, Type::Unit))
                     }
                     (Type::List(inner), "map") => {
-                        let Expr::Lambda { params, body, .. } = &args[0] else {
-                            return Err("`map` expects a lambda `|x: T| ...`".to_string());
+                        let closure_val = if let Expr::Lambda { .. } = &args[0] {
+                            None
+                        } else {
+                            let (fn_op, fn_ty) = self.lower_expr(&args[0], None)?;
+                            let Type::Fn(_, ret_ty) = fn_ty else {
+                                return Err("`map` expects a function or lambda".to_string());
+                            };
+                            Some((fn_op, *ret_ty))
                         };
-                        let param_name = params
-                            .first()
-                            .map(|p| p.name.clone())
-                            .unwrap_or_else(|| "_".to_string());
+                        let param_name = if let Expr::Lambda { params, .. } = &args[0] {
+                            params
+                                .first()
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| "_".to_string())
+                        } else {
+                            "_".to_string()
+                        };
                         let len_id =
                             self.assign_to_new_local(Rvalue::ListLen(b_op.clone()), Type::Int);
                         let idx_id = self.alloc_local(None, Type::Int);
@@ -1805,7 +1975,17 @@ impl<'a> FnLowerer<'a> {
                             (*inner).clone(),
                         );
                         self.define_var(param_name, item_id, (*inner).clone(), false);
-                        let (mapped_op, mapped_ty) = self.lower_expr(body, None)?;
+                        let (mapped_op, mapped_ty) = if let Some((fn_op, ret_ty)) = closure_val {
+                            self.emit_closure_call(
+                                fn_op,
+                                vec![(Operand::Copy(item_id), (*inner).clone())],
+                                ret_ty,
+                            )?
+                        } else if let Expr::Lambda { body, .. } = &args[0] {
+                            self.lower_expr(body, None)?
+                        } else {
+                            unreachable!()
+                        };
                         let out_list_ty = Type::List(Box::new(mapped_ty.clone()));
                         self.locals[out_id.0].ty = out_list_ty.clone();
                         self.blocks[init_bb.0].stmts[init_stmt_idx] = MirStmt::Assign(
@@ -1839,13 +2019,23 @@ impl<'a> FnLowerer<'a> {
                         Ok((Operand::Copy(out_id), out_list_ty))
                     }
                     (Type::List(inner), "filter") => {
-                        let Expr::Lambda { params, body, .. } = &args[0] else {
-                            return Err("`filter` expects a lambda `|x: T| ...`".to_string());
+                        let closure_val = if let Expr::Lambda { .. } = &args[0] {
+                            None
+                        } else {
+                            let (fn_op, fn_ty) = self.lower_expr(&args[0], None)?;
+                            if !matches!(fn_ty, Type::Fn(_, _)) {
+                                return Err("`filter` expects a function or lambda".to_string());
+                            }
+                            Some(fn_op)
                         };
-                        let param_name = params
-                            .first()
-                            .map(|p| p.name.clone())
-                            .unwrap_or_else(|| "_".to_string());
+                        let param_name = if let Expr::Lambda { params, .. } = &args[0] {
+                            params
+                                .first()
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| "_".to_string())
+                        } else {
+                            "_".to_string()
+                        };
                         let len_id =
                             self.assign_to_new_local(Rvalue::ListLen(b_op.clone()), Type::Int);
                         let idx_id = self.alloc_local(None, Type::Int);
@@ -1891,7 +2081,17 @@ impl<'a> FnLowerer<'a> {
                             (*inner).clone(),
                         );
                         self.define_var(param_name, item_id, (*inner).clone(), false);
-                        let (pred_op, _) = self.lower_expr(body, Some(&Type::Bool))?;
+                        let (pred_op, _) = if let Some(fn_op) = closure_val {
+                            self.emit_closure_call(
+                                fn_op,
+                                vec![(Operand::Copy(item_id), (*inner).clone())],
+                                Type::Bool,
+                            )?
+                        } else if let Expr::Lambda { body, .. } = &args[0] {
+                            self.lower_expr(body, Some(&Type::Bool))?
+                        } else {
+                            unreachable!()
+                        };
                         self.pop_scope()?;
                         self.terminate(Terminator::Branch {
                             cond: pred_op,
@@ -1927,17 +2127,29 @@ impl<'a> FnLowerer<'a> {
                     }
                     (Type::List(inner), "fold") => {
                         let (init_op, acc_ty) = self.lower_expr(&args[0], None)?;
-                        let Expr::Lambda { params, body, .. } = &args[1] else {
-                            return Err("`fold` expects (init, |acc: A, x: T| ...)".to_string());
+                        let closure_val = if let Expr::Lambda { .. } = &args[1] {
+                            None
+                        } else {
+                            let (fn_op, fn_ty) = self.lower_expr(&args[1], None)?;
+                            if !matches!(fn_ty, Type::Fn(_, _)) {
+                                return Err("`fold` expects (init, fn or lambda)".to_string());
+                            }
+                            Some(fn_op)
                         };
-                        let acc_name = params
-                            .first()
-                            .map(|p| p.name.clone())
-                            .unwrap_or_else(|| "acc".to_string());
-                        let elem_name = params
-                            .get(1)
-                            .map(|p| p.name.clone())
-                            .unwrap_or_else(|| "x".to_string());
+                        let (acc_name, elem_name) = if let Expr::Lambda { params, .. } = &args[1] {
+                            (
+                                params
+                                    .first()
+                                    .map(|p| p.name.clone())
+                                    .unwrap_or_else(|| "acc".to_string()),
+                                params
+                                    .get(1)
+                                    .map(|p| p.name.clone())
+                                    .unwrap_or_else(|| "x".to_string()),
+                            )
+                        } else {
+                            ("acc".to_string(), "x".to_string())
+                        };
                         let len_id =
                             self.assign_to_new_local(Rvalue::ListLen(b_op.clone()), Type::Int);
                         let idx_id = self.alloc_local(None, Type::Int);
@@ -1981,7 +2193,20 @@ impl<'a> FnLowerer<'a> {
                         );
                         self.define_var(acc_name, acc_id, acc_ty.clone(), false);
                         self.define_var(elem_name, item_id, (*inner).clone(), false);
-                        let (next_acc_op, _) = self.lower_expr(body, Some(&acc_ty))?;
+                        let (next_acc_op, _) = if let Some(fn_op) = closure_val {
+                            self.emit_closure_call(
+                                fn_op,
+                                vec![
+                                    (Operand::Copy(acc_id), acc_ty.clone()),
+                                    (Operand::Copy(item_id), (*inner).clone()),
+                                ],
+                                acc_ty.clone(),
+                            )?
+                        } else if let Expr::Lambda { body, .. } = &args[1] {
+                            self.lower_expr(body, Some(&acc_ty))?
+                        } else {
+                            unreachable!()
+                        };
                         self.push_stmt(MirStmt::Assign(acc_id, Rvalue::Use(next_acc_op)));
                         self.pop_scope()?;
                         let next_id = self.assign_to_new_local(
@@ -2042,7 +2267,49 @@ impl<'a> FnLowerer<'a> {
                     _ => Err(format!("unknown method `{name}` in MIR lowering")),
                 }
             }
-            _ => Err("unsupported call target in MIR lowering".to_string()),
+            _ => {
+                let (callee_op, callee_ty) = self.lower_expr(callee, None)?;
+                let Type::Fn(param_tys, ret_ty) = callee_ty else {
+                    return Err("unsupported call target in MIR lowering".to_string());
+                };
+                let mut typed_args = Vec::with_capacity(args.len());
+                for (i, arg) in args.iter().enumerate() {
+                    let (op, aty) = self.lower_expr(arg, param_tys.get(i))?;
+                    typed_args.push((op, param_tys.get(i).cloned().unwrap_or(aty)));
+                }
+                self.emit_closure_call(callee_op, typed_args, *ret_ty)
+            }
+        }
+    }
+
+    fn emit_closure_call(
+        &mut self,
+        callee: Operand,
+        args: Vec<(Operand, Type)>,
+        ret_ty: Type,
+    ) -> Result<(Operand, Type), String> {
+        if ret_ty == Type::Unit {
+            self.push_stmt(MirStmt::CallClosure {
+                dst: None,
+                callee,
+                args,
+                ret_ty: Type::Unit,
+            });
+            Ok((Operand::Unit, Type::Unit))
+        } else {
+            let id = self.alloc_local(None, ret_ty.clone());
+            self.push_stmt(MirStmt::CallClosure {
+                dst: Some(id),
+                callee,
+                args,
+                ret_ty: ret_ty.clone(),
+            });
+            if is_refcounted(&ret_ty) {
+                if let Some(rc_top) = self.rc_scopes.last_mut() {
+                    rc_top.push(id);
+                }
+            }
+            Ok((Operand::Copy(id), ret_ty))
         }
     }
 
@@ -2382,6 +2649,174 @@ fn infer_subst_mir(pat: &Type, actual: &Type, subst: &mut HashMap<String, Type>)
             infer_subst_mir(po, ao, subst);
             infer_subst_mir(pe, ae, subst);
         }
+        (Type::Fn(pp, pr), Type::Fn(ap, ar)) => {
+            for (p, a) in pp.iter().zip(ap.iter()) {
+                infer_subst_mir(p, a, subst);
+            }
+            infer_subst_mir(pr, ar, subst);
+        }
         _ => {}
+    }
+}
+
+fn collect_free_vars_expr(
+    expr: &Expr,
+    bound: &mut HashSet<String>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    match expr {
+        Expr::Int(_, _) | Expr::Float(_, _) | Expr::Bool(_, _) => {}
+        Expr::Ident(name, _) => {
+            if !bound.contains(name) && seen.insert(name.clone()) {
+                out.push(name.clone());
+            }
+        }
+        Expr::String(parts, _) => {
+            for p in parts {
+                if let ExprStringPart::Expr(e) = p {
+                    collect_free_vars_expr(e, bound, seen, out);
+                }
+            }
+        }
+        Expr::List(items, _) => {
+            for item in items {
+                collect_free_vars_expr(item, bound, seen, out);
+            }
+        }
+        Expr::Unary { expr, .. } | Expr::Try { expr, .. } | Expr::Field { base: expr, .. } => {
+            collect_free_vars_expr(expr, bound, seen, out);
+        }
+        Expr::Binary { left, right, .. }
+        | Expr::Index {
+            base: left,
+            index: right,
+            ..
+        } => {
+            collect_free_vars_expr(left, bound, seen, out);
+            collect_free_vars_expr(right, bound, seen, out);
+        }
+        Expr::Call { callee, args, .. } => {
+            collect_free_vars_expr(callee, bound, seen, out);
+            for a in args {
+                collect_free_vars_expr(a, bound, seen, out);
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_free_vars_expr(cond, bound, seen, out);
+            collect_free_vars_block(then_branch, bound, seen, out);
+            if let Some(eb) = else_branch {
+                collect_free_vars_expr(eb, bound, seen, out);
+            }
+        }
+        Expr::Block(b) => collect_free_vars_block(b, bound, seen, out),
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_free_vars_expr(v, bound, seen, out);
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_free_vars_expr(scrutinee, bound, seen, out);
+            for arm in arms {
+                let mut inner_bound = bound.clone();
+                collect_pat_bindings(&arm.pattern, &mut inner_bound);
+                collect_free_vars_expr(&arm.body, &mut inner_bound, seen, out);
+            }
+        }
+        Expr::Lambda { params, body, .. } => {
+            let mut inner_bound = bound.clone();
+            for p in params {
+                inner_bound.insert(p.name.clone());
+            }
+            collect_free_vars_expr(body, &mut inner_bound, seen, out);
+        }
+    }
+}
+
+fn collect_free_vars_block(
+    block: &Block,
+    bound: &HashSet<String>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    let mut inner_bound = bound.clone();
+    for s in &block.stmts {
+        collect_free_vars_stmt(s, &mut inner_bound, seen, out);
+    }
+    if let Some(t) = &block.tail {
+        collect_free_vars_expr(t, &mut inner_bound, seen, out);
+    }
+}
+
+fn collect_free_vars_stmt(
+    stmt: &Stmt,
+    bound: &mut HashSet<String>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    match stmt {
+        Stmt::Let { name, value, .. } => {
+            collect_free_vars_expr(value, bound, seen, out);
+            bound.insert(name.clone());
+        }
+        Stmt::LetStruct { fields, value, .. } => {
+            collect_free_vars_expr(value, bound, seen, out);
+            for f in fields {
+                bound.insert(f.clone());
+            }
+        }
+        Stmt::Assign { name, value, .. } => {
+            if !bound.contains(name) && seen.insert(name.clone()) {
+                out.push(name.clone());
+            }
+            collect_free_vars_expr(value, bound, seen, out);
+        }
+        Stmt::Return { value: Some(e), .. } | Stmt::Defer(e) | Stmt::Expr(e) => {
+            collect_free_vars_expr(e, bound, seen, out);
+        }
+        Stmt::Return { value: None, .. } | Stmt::Break(_) | Stmt::Continue(_) => {}
+        Stmt::While { cond, body, .. } => {
+            collect_free_vars_expr(cond, bound, seen, out);
+            collect_free_vars_block(body, bound, seen, out);
+        }
+        Stmt::Loop { body, .. } => collect_free_vars_block(body, bound, seen, out),
+        Stmt::For {
+            var, iter, body, ..
+        } => {
+            match iter {
+                ForIter::Range { start, end } => {
+                    collect_free_vars_expr(start, bound, seen, out);
+                    collect_free_vars_expr(end, bound, seen, out);
+                }
+                ForIter::Expr(it) => {
+                    collect_free_vars_expr(it, bound, seen, out);
+                }
+            }
+            let mut inner_bound = bound.clone();
+            inner_bound.insert(var.clone());
+            collect_free_vars_block(body, &inner_bound, seen, out);
+        }
+    }
+}
+
+fn collect_pat_bindings(pat: &Pattern, bound: &mut HashSet<String>) {
+    match pat {
+        Pattern::Ident(n, _) => {
+            bound.insert(n.clone());
+        }
+        Pattern::Variant { args, .. } => {
+            for a in args {
+                collect_pat_bindings(a, bound);
+            }
+        }
+        Pattern::Wildcard(_) | Pattern::Int(_, _) | Pattern::Bool(_, _) | Pattern::String(_, _) => {
+        }
     }
 }

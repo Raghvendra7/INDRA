@@ -70,7 +70,7 @@ impl Codegen {
 
     fn resolve_type(&mut self, te: &TypeExpr) -> Type {
         match te {
-            TypeExpr::Unit(_) => Type::Unit,
+            TypeExpr::Unit(_) | TypeExpr::Fn { .. } => Type::Unit,
             TypeExpr::Named { name, args, .. } => match name.as_str() {
                 "Int" => Type::Int,
                 "Float" => Type::Float,

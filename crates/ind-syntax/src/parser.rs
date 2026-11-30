@@ -413,6 +413,33 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> Result<TypeExpr, SyntaxError> {
+        if *self.peek_kind() == TokenKind::Fn {
+            let start = self.advance().span;
+            self.expect(TokenKind::LParen, "`(`")?;
+            let mut params = Vec::new();
+            while *self.peek_kind() != TokenKind::RParen {
+                params.push(self.parse_type()?);
+                if *self.peek_kind() == TokenKind::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            let mut end = self.expect(TokenKind::RParen, "`)`")?.span;
+            let ret = if *self.peek_kind() == TokenKind::Colon {
+                self.advance();
+                let r = self.parse_type()?;
+                end = r.span();
+                r
+            } else {
+                TypeExpr::Unit(end)
+            };
+            return Ok(TypeExpr::Fn {
+                params,
+                ret: Box::new(ret),
+                span: start.merge(end),
+            });
+        }
         if *self.peek_kind() == TokenKind::LParen {
             let start = self.advance().span;
             let end = self.expect(TokenKind::RParen, "`)`")?.span;
@@ -819,6 +846,16 @@ impl Parser {
             TokenKind::If => self.parse_if(),
             TokenKind::Match => self.parse_match(),
             TokenKind::Pipe => self.parse_lambda(),
+            TokenKind::OrOr => {
+                let start = self.advance().span;
+                let body = self.parse_expr(true)?;
+                let span = start.merge(body.span());
+                Ok(Expr::Lambda {
+                    params: Vec::new(),
+                    body: Box::new(body),
+                    span,
+                })
+            }
             TokenKind::Int(v) => {
                 let s = self.advance().span;
                 Ok(Expr::Int(v, s))

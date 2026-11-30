@@ -103,7 +103,22 @@ pub enum TypeExpr {
         args: Vec<TypeExpr>,
         span: Span,
     },
+    Fn {
+        params: Vec<TypeExpr>,
+        ret: Box<TypeExpr>,
+        span: Span,
+    },
     Unit(Span),
+}
+
+impl TypeExpr {
+    pub fn span(&self) -> Span {
+        match self {
+            TypeExpr::Named { span, .. } | TypeExpr::Fn { span, .. } | TypeExpr::Unit(span) => {
+                *span
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

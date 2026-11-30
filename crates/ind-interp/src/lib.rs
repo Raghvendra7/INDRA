@@ -27,6 +27,10 @@ pub enum Value {
     },
     List(Rc<RefCell<Vec<Value>>>),
     Map(Rc<RefCell<Vec<(Value, Value)>>>),
+    Closure {
+        func: String,
+        captures: Vec<Value>,
+    },
     Unit,
 }
 
@@ -43,6 +47,7 @@ impl fmt::Display for Value {
             } => write!(f, "{enum_name}.{variant}"),
             Value::List(items) => write!(f, "<list len={}>", items.borrow().len()),
             Value::Map(items) => write!(f, "<map len={}>", items.borrow().len()),
+            Value::Closure { func, .. } => write!(f, "<fn {func}>"),
             Value::Unit => write!(f, "()"),
         }
     }

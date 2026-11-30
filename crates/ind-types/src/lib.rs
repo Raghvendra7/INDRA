@@ -130,6 +130,10 @@ impl Checker {
     fn resolve_type(&mut self, te: &TypeExpr) -> Type {
         match te {
             TypeExpr::Unit(_) => Type::Unit,
+            TypeExpr::Fn { params, ret, .. } => Type::Fn(
+                params.iter().map(|p| self.resolve_type(p)).collect(),
+                Box::new(self.resolve_type(ret)),
+            ),
             TypeExpr::Named { name, args, span } => match name.as_str() {
                 "Int" => Type::Int,
                 "Float" => Type::Float,
@@ -601,6 +605,9 @@ impl Checker {
                 if name == "None" {
                     return Type::Option(Box::new(Type::Unknown));
                 }
+                if let Some(sig) = self.functions.get(name) {
+                    return Type::Fn(sig.params.clone(), Box::new(sig.ret.clone()));
+                }
                 self.diags.push(Diagnostic::error(
                     "E0001",
                     format!("cannot find name `{name}` in this scope"),
@@ -1035,6 +1042,9 @@ impl Checker {
                     Type::Result(Box::new(Type::Unknown), Box::new(err))
                 }
                 _ => {
+                    if let Some((var_ty, _)) = self.lookup(name) {
+                        return self.check_fn_value_call(&var_ty, &arg_tys, args, span);
+                    }
                     let Some(sig) = self.functions.get(name).cloned() else {
                         self.diags.push(Diagnostic::error(
                             "E0001",
@@ -1284,7 +1294,53 @@ impl Checker {
                     }
                 }
             }
-            _ => Type::Unknown,
+            _ => {
+                let cty = self.check_expr(callee);
+                self.check_fn_value_call(&cty, &arg_tys, args, span)
+            }
+        }
+    }
+
+    fn check_fn_value_call(
+        &mut self,
+        callee_ty: &Type,
+        arg_tys: &[Type],
+        args: &[Expr],
+        span: Span,
+    ) -> Type {
+        match callee_ty {
+            Type::Fn(param_tys, ret_ty) => {
+                if arg_tys.len() != param_tys.len() {
+                    self.diags.push(Diagnostic::error(
+                        "E0002",
+                        format!(
+                            "expected {} arguments, found {}",
+                            param_tys.len(),
+                            arg_tys.len()
+                        ),
+                        span,
+                    ));
+                }
+                for (i, (expected, actual)) in param_tys.iter().zip(arg_tys.iter()).enumerate() {
+                    if !types_compatible(expected, actual) {
+                        self.diags.push(Diagnostic::error(
+                            "E0002",
+                            format!("type mismatch: expected `{expected}`, found `{actual}`"),
+                            args[i].span(),
+                        ));
+                    }
+                }
+                *ret_ty.clone()
+            }
+            Type::Unknown => Type::Unknown,
+            other => {
+                self.diags.push(Diagnostic::error(
+                    "E0002",
+                    format!("cannot call value of type `{other}`"),
+                    span,
+                ));
+                Type::Unknown
+            }
         }
     }
 

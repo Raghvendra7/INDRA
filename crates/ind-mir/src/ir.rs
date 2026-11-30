@@ -130,6 +130,10 @@ pub enum Rvalue {
     OptionVal(Operand),
     ResultOkVal(Operand),
     ResultErrVal(Operand),
+    MakeClosure {
+        func: String,
+        captures: Vec<(Operand, Type)>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +143,12 @@ pub enum MirStmt {
         dst: Option<LocalId>,
         callee: String,
         args: Vec<Operand>,
+    },
+    CallClosure {
+        dst: Option<LocalId>,
+        callee: Operand,
+        args: Vec<(Operand, Type)>,
+        ret_ty: Type,
     },
     ListPush {
         list: Operand,
@@ -178,6 +188,7 @@ pub struct BasicBlock {
 pub struct MirFn {
     pub name: String,
     pub params: Vec<(LocalId, Type)>,
+    pub capture_count: usize,
     pub ret: Type,
     pub locals: Vec<MirLocal>,
     pub blocks: Vec<BasicBlock>,
@@ -191,5 +202,8 @@ pub struct MirProgram {
 }
 
 pub fn is_refcounted(ty: &Type) -> bool {
-    matches!(ty, Type::String | Type::List(_) | Type::Map(_, _))
+    matches!(
+        ty,
+        Type::String | Type::List(_) | Type::Map(_, _) | Type::Fn(_, _)
+    )
 }

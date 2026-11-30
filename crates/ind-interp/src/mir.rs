@@ -65,6 +65,25 @@ impl<'a> MirInterp<'a> {
                             locals[d.0] = res;
                         }
                     }
+                    MirStmt::CallClosure {
+                        dst, callee, args, ..
+                    } => {
+                        let Value::Closure { func, captures } = self.eval_op(callee, &locals)?
+                        else {
+                            return Err(RuntimeError::err("CallClosure on non-Closure"));
+                        };
+                        let mut full_args = captures;
+                        for (a, _) in args {
+                            full_args.push(self.eval_op(a, &locals)?);
+                        }
+                        let target = self.functions.get(&func).copied().ok_or_else(|| {
+                            RuntimeError::err(format!("unknown closure `{func}`"))
+                        })?;
+                        let res = self.call_fn(target, full_args)?;
+                        if let Some(d) = dst {
+                            locals[d.0] = res;
+                        }
+                    }
                     MirStmt::ListPush { list, item } => {
                         let lval = self.eval_op(list, &locals)?;
                         let ival = self.eval_op(item, &locals)?;
@@ -525,6 +544,16 @@ impl<'a> MirInterp<'a> {
                     return Err(RuntimeError::err("payload extract on non-Variant"));
                 };
                 Ok(payload[0].clone())
+            }
+            Rvalue::MakeClosure { func, captures } => {
+                let mut cap_vals = Vec::with_capacity(captures.len());
+                for (op, _) in captures {
+                    cap_vals.push(self.eval_op(op, locals)?);
+                }
+                Ok(Value::Closure {
+                    func: func.clone(),
+                    captures: cap_vals,
+                })
             }
         }
     }
