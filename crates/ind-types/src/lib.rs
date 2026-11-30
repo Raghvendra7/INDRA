@@ -1137,6 +1137,42 @@ impl Checker {
                     }
                     Type::Int
                 }
+                "parse_float" => {
+                    if let Some(arg_ty) = arg_tys.first() {
+                        if !types_compatible(&Type::String, arg_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `String`, found `{arg_ty}`"),
+                                args[0].span(),
+                            ));
+                        }
+                    }
+                    Type::Result(Box::new(Type::Float), Box::new(Type::String))
+                }
+                "int_to_float" => {
+                    if let Some(arg_ty) = arg_tys.first() {
+                        if !types_compatible(&Type::Int, arg_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `Int`, found `{arg_ty}`"),
+                                args[0].span(),
+                            ));
+                        }
+                    }
+                    Type::Float
+                }
+                "float_to_int" => {
+                    if let Some(arg_ty) = arg_tys.first() {
+                        if !types_compatible(&Type::Float, arg_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0002",
+                                format!("type mismatch: expected `Float`, found `{arg_ty}`"),
+                                args[0].span(),
+                            ));
+                        }
+                    }
+                    Type::Int
+                }
                 "map_new" => Type::Map(Box::new(Type::Unknown), Box::new(Type::Unknown)),
                 "set_new" => Type::Set(Box::new(Type::Unknown)),
                 "channel_new" => Type::Channel(Box::new(Type::Unknown)),
@@ -1354,6 +1390,21 @@ impl Checker {
                     (Type::List(_), "fold") => arg_tys.first().cloned().unwrap_or(Type::Unknown),
                     (Type::List(_), "any") | (Type::List(_), "all") => Type::Bool,
                     (Type::List(inner), "find") => Type::Option(inner),
+                    (Type::List(inner), "reverse") | (Type::List(inner), "sort") => {
+                        Type::List(inner)
+                    }
+                    (Type::List(inner), "slice") => {
+                        for (i, arg_ty) in arg_tys.iter().take(2).enumerate() {
+                            if !types_compatible(&Type::Int, arg_ty) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0002",
+                                    format!("type mismatch: expected `Int`, found `{arg_ty}`"),
+                                    args[i].span(),
+                                ));
+                            }
+                        }
+                        Type::List(inner)
+                    }
                     (Type::List(_), "join") => {
                         if let Some(arg_ty) = arg_tys.first() {
                             if !types_compatible(&Type::String, arg_ty) {

@@ -682,6 +682,25 @@ impl<'a> MirCodegen<'a> {
                         );
                     }
                 }
+                "parse_float" => {
+                    if let Some(d) = dst {
+                        let lname = local_name(*d);
+                        let s = emit_op(&args[0]);
+                        let _ = writeln!(out, "    {{ double _ok = 0.0; IndStr _err = NULL; if (ind_parse_float({s}, &_ok, &_err)) {{ {lname}.tag = 0; {lname}.ok = _ok; }} else {{ {lname}.tag = 1; {lname}.err = _err; }} }}");
+                    }
+                }
+                "int_to_float" => {
+                    if let Some(d) = dst {
+                        let n = emit_op(&args[0]);
+                        let _ = writeln!(out, "    {} = (double)({n});", local_name(*d));
+                    }
+                }
+                "float_to_int" => {
+                    if let Some(d) = dst {
+                        let x = emit_op(&args[0]);
+                        let _ = writeln!(out, "    {} = (int64_t)({x});", local_name(*d));
+                    }
+                }
                 _ => {
                     let arg_strs: Vec<String> = args.iter().map(emit_op).collect();
                     let call = format!("{}({})", c_fn_name(callee), arg_strs.join(", "));
@@ -975,6 +994,23 @@ impl<'a> MirCodegen<'a> {
             Rvalue::ListJoin { base, sep } => {
                 format!("ind_list_join({}, {})", emit_op(base), emit_op(sep))
             }
+            Rvalue::ListReverse { base, .. } => format!("ind_list_reverse({})", emit_op(base)),
+            Rvalue::ListSort { base, elem_ty } => {
+                let kind = match elem_ty {
+                    Type::Float => 1,
+                    Type::String => 2,
+                    _ => 0,
+                };
+                format!("ind_list_sort({}, {kind})", emit_op(base))
+            }
+            Rvalue::ListSlice {
+                base, start, end, ..
+            } => format!(
+                "ind_list_slice({}, {}, {})",
+                emit_op(base),
+                emit_op(start),
+                emit_op(end)
+            ),
             Rvalue::StringInterp(parts) => {
                 if parts.is_empty() {
                     "ind_str_lit(\"\")".to_string()
@@ -1086,6 +1122,66 @@ static IndStr ind_list_join(IndList l, IndStr sep) {
     IndStr res = ind_str_slice(buf, pos);
     free(buf);
     return res;
+}
+
+static bool ind_parse_float(IndStr s, double* out_val, IndStr* out_err) {
+    char* end = NULL;
+    double v = strtod(s->data, &end);
+    if (end == s->data || *end != '\0') {
+        *out_err = ind_str_lit("invalid float");
+        return false;
+    }
+    *out_val = v;
+    return true;
+}
+
+static IndList ind_list_reverse(IndList l) {
+    IndList out = ind_list_new(l->elem_size);
+    for (size_t i = l->len; i > 0; i--) {
+        ind_list_push(out, l->data + (i - 1) * l->elem_size);
+    }
+    return out;
+}
+
+static IndList ind_list_slice(IndList l, int64_t start, int64_t end) {
+    size_t lo = start < 0 ? 0 : (size_t)start;
+    if (lo > l->len) lo = l->len;
+    size_t hi = end < 0 ? 0 : (size_t)end;
+    if (hi > l->len) hi = l->len;
+    if (hi < lo) hi = lo;
+    IndList out = ind_list_new(l->elem_size);
+    for (size_t i = lo; i < hi; i++) {
+        ind_list_push(out, l->data + i * l->elem_size);
+    }
+    return out;
+}
+
+static int ind_cmp_i64(const void* a, const void* b) {
+    int64_t x = *(const int64_t*)a, y = *(const int64_t*)b;
+    return (x > y) - (x < y);
+}
+
+static int ind_cmp_f64(const void* a, const void* b) {
+    double x = *(const double*)a, y = *(const double*)b;
+    return (x > y) - (x < y);
+}
+
+static int ind_cmp_str(const void* a, const void* b) {
+    IndStr x = *(const IndStr*)a, y = *(const IndStr*)b;
+    return strcmp(x->data, y->data);
+}
+
+static IndList ind_list_sort(IndList l, int kind) {
+    IndList out = ind_list_new(l->elem_size);
+    for (size_t i = 0; i < l->len; i++) {
+        ind_list_push(out, l->data + i * l->elem_size);
+    }
+    if (out->len > 1) {
+        if (kind == 1) qsort(out->data, out->len, out->elem_size, ind_cmp_f64);
+        else if (kind == 2) qsort(out->data, out->len, out->elem_size, ind_cmp_str);
+        else qsort(out->data, out->len, out->elem_size, ind_cmp_i64);
+    }
+    return out;
 }
 
 static int64_t ind_now_ms(void) {

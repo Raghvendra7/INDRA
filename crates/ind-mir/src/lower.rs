@@ -1750,6 +1750,37 @@ impl<'a> FnLowerer<'a> {
                     });
                     Ok((Operand::Copy(id), Type::Int))
                 }
+                "parse_float" => {
+                    let (s_op, _) = self.lower_expr(&args[0], Some(&Type::String))?;
+                    let res_ty = Type::Result(Box::new(Type::Float), Box::new(Type::String));
+                    let id = self.alloc_local(None, res_ty.clone());
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "parse_float".to_string(),
+                        args: vec![s_op],
+                    });
+                    Ok((Operand::Copy(id), res_ty))
+                }
+                "int_to_float" => {
+                    let (n_op, _) = self.lower_expr(&args[0], Some(&Type::Int))?;
+                    let id = self.alloc_local(None, Type::Float);
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "int_to_float".to_string(),
+                        args: vec![n_op],
+                    });
+                    Ok((Operand::Copy(id), Type::Float))
+                }
+                "float_to_int" => {
+                    let (x_op, _) = self.lower_expr(&args[0], Some(&Type::Float))?;
+                    let id = self.alloc_local(None, Type::Int);
+                    self.push_stmt(MirStmt::Call {
+                        dst: Some(id),
+                        callee: "float_to_int".to_string(),
+                        args: vec![x_op],
+                    });
+                    Ok((Operand::Copy(id), Type::Int))
+                }
                 "map_new" => {
                     let (key_ty, val_ty) = match expected {
                         Some(Type::Map(k, v)) => ((**k).clone(), (**v).clone()),
@@ -2464,6 +2495,43 @@ impl<'a> FnLowerer<'a> {
                             Type::String,
                         );
                         Ok((Operand::Copy(id), Type::String))
+                    }
+                    (Type::List(inner), "reverse") => {
+                        let ty = Type::List(inner.clone());
+                        let id = self.assign_to_new_local(
+                            Rvalue::ListReverse {
+                                base: b_op,
+                                elem_ty: *inner,
+                            },
+                            ty.clone(),
+                        );
+                        Ok((Operand::Copy(id), ty))
+                    }
+                    (Type::List(inner), "sort") => {
+                        let ty = Type::List(inner.clone());
+                        let id = self.assign_to_new_local(
+                            Rvalue::ListSort {
+                                base: b_op,
+                                elem_ty: *inner,
+                            },
+                            ty.clone(),
+                        );
+                        Ok((Operand::Copy(id), ty))
+                    }
+                    (Type::List(inner), "slice") => {
+                        let (s_op, _) = self.lower_expr(&args[0], Some(&Type::Int))?;
+                        let (e_op, _) = self.lower_expr(&args[1], Some(&Type::Int))?;
+                        let ty = Type::List(inner.clone());
+                        let id = self.assign_to_new_local(
+                            Rvalue::ListSlice {
+                                base: b_op,
+                                start: s_op,
+                                end: e_op,
+                                elem_ty: *inner,
+                            },
+                            ty.clone(),
+                        );
+                        Ok((Operand::Copy(id), ty))
                     }
                     (Type::List(inner), "any") => {
                         let (fn_op, _) = self.lower_expr(&args[0], None)?;

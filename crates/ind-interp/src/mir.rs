@@ -381,6 +381,35 @@ impl<'a> MirInterp<'a> {
                 };
                 Ok(Value::Int((*a).max(*b)))
             }
+            "parse_float" => {
+                let Some(Value::String(s)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("`parse_float` expects String"));
+                };
+                Ok(match s.trim().parse::<f64>() {
+                    Ok(x) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Ok".to_string(),
+                        payload: vec![Value::Float(x)],
+                    },
+                    Err(e) => Value::Variant {
+                        enum_name: "Result".to_string(),
+                        variant: "Err".to_string(),
+                        payload: vec![Value::String(e.to_string())],
+                    },
+                })
+            }
+            "int_to_float" => {
+                let Some(Value::Int(n)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("`int_to_float` expects Int"));
+                };
+                Ok(Value::Float(*n as f64))
+            }
+            "float_to_int" => {
+                let Some(Value::Float(x)) = arg_vals.first() else {
+                    return Err(RuntimeError::err("`float_to_int` expects Float"));
+                };
+                Ok(Value::Int(*x as i64))
+            }
             _ => {
                 let func = self
                     .functions
@@ -686,6 +715,46 @@ impl<'a> MirInterp<'a> {
                     .map(|v| v.to_string())
                     .collect();
                 Ok(Value::String(parts.join(&sep_s)))
+            }
+            Rvalue::ListReverse { base, .. } => {
+                let Value::List(items) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("reverse on non-List"));
+                };
+                let mut cloned = items.lock().unwrap().clone();
+                cloned.reverse();
+                Ok(Value::List(Arc::new(Mutex::new(cloned))))
+            }
+            Rvalue::ListSort { base, .. } => {
+                let Value::List(items) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("sort on non-List"));
+                };
+                let mut cloned = items.lock().unwrap().clone();
+                cloned.sort_by(|a, b| match (a, b) {
+                    (Value::Int(x), Value::Int(y)) => x.cmp(y),
+                    (Value::Float(x), Value::Float(y)) => {
+                        x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
+                    }
+                    (Value::String(x), Value::String(y)) => x.cmp(y),
+                    _ => std::cmp::Ordering::Equal,
+                });
+                Ok(Value::List(Arc::new(Mutex::new(cloned))))
+            }
+            Rvalue::ListSlice {
+                base, start, end, ..
+            } => {
+                let Value::List(items) = self.eval_op(base, locals)? else {
+                    return Err(RuntimeError::err("slice on non-List"));
+                };
+                let Value::Int(st) = self.eval_op(start, locals)? else {
+                    return Err(RuntimeError::err("slice start must be Int"));
+                };
+                let Value::Int(en) = self.eval_op(end, locals)? else {
+                    return Err(RuntimeError::err("slice end must be Int"));
+                };
+                let guard = items.lock().unwrap();
+                let lo = (st.max(0) as usize).min(guard.len());
+                let hi = (en.max(0) as usize).min(guard.len()).max(lo);
+                Ok(Value::List(Arc::new(Mutex::new(guard[lo..hi].to_vec()))))
             }
             Rvalue::StringInterp(parts) => {
                 let mut out = String::new();

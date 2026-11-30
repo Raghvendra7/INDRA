@@ -131,6 +131,20 @@ pub enum Rvalue {
         base: Operand,
         sep: Operand,
     },
+    ListReverse {
+        base: Operand,
+        elem_ty: Type,
+    },
+    ListSort {
+        base: Operand,
+        elem_ty: Type,
+    },
+    ListSlice {
+        base: Operand,
+        start: Operand,
+        end: Operand,
+        elem_ty: Type,
+    },
     StringInterp(Vec<MirStrPart>),
     EnumTag(Operand),
     VariantPayload {

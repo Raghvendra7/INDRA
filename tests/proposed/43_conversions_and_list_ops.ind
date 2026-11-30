@@ -1,0 +1,18 @@
+fn main() {
+    let f = parse_float("3.5").unwrap_or(0.0)
+    print(float_to_int(f * int_to_float(2)))
+    print(parse_float("bad").is_err())
+
+    let nums = [5, 1, 4, 2, 3]
+    let sorted = nums.sort()
+    let rev = sorted.reverse()
+    let mid = sorted.slice(1, 4)
+    print(sorted[0])
+    print(sorted[4])
+    print(rev[0])
+    print(mid.len())
+    print(mid[0])
+
+    let words = ["zebra", "apple", "mango"].sort()
+    print(words.join(","))
+}
