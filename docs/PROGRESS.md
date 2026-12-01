@@ -9,13 +9,14 @@ All Core 0 (Levels 0-7) + M3 + M4 + M5 stdlib/DX milestones complete and merged 
 - Language features: `|>` pipe operator, `defer`, multi-file & package `import` (`indra.toml` + `indra.lock` + semver `^`/`~`/`>=`/`=` + registry index), `Float` ops, generic `struct`/`enum`/`fn`, `impl` methods, named/default args, multi-line `"""..."""` strings, `trait` + `impl Trait for Type`, struct destructuring `let`, `match` guards (`if cond =>`), first-class closures with captures (`fn(T): R`, `|x: T| expr`, `|| expr`), and concurrency (`spawn`, `Task<T>`, `Channel<T>`).
 
 ## Current level / pass count
-- Level: 7 + M3–M26 (LSP `documentLink` and file lifecycle/watch notifications)
+- Level: 7 + M3–M27 (VS Code extension `editors/vscode` with TextMate grammar, language config, `indra lsp`, and CodeLens commands)
 - Conformance: 21/21 (run + diagnostics), 17/17 (native C11 build), 28/28 proposed tests (`18`–`45` in both run and build modes)
 
 ## Next step
-M27+ next options: Cranelift/LLVM native backend or `indra` VS Code extension / editor integration (`editors/vscode`).
+M28+ next options: Cranelift/LLVM native backend or `indra` DAP debugger adapter (`indra dap`).
 
 ## Log
+- 2026-12-01: Added `editors/vscode` extension (`package.json`, `language-configuration.json`, `syntaxes/indra.tmLanguage.json`, `extension.js`, `README.md`) with TextMate grammar, `indra lsp` integration, `indra.runTest` / `indra.runMain` commands, and `tests::vscode_extension_files_are_valid`.
 - 2026-12-01: Added LSP `textDocument/documentLink` (clickable `import` path/package links), `textDocument/didSave`, `textDocument/didClose` (clearing stale diagnostics), and `workspace/didChangeWatchedFiles`.
 - 2026-12-01: Added LSP `textDocument/typeDefinition` (resolving variable/parameter/field/return types to `struct`/`enum`/`trait` declarations) and `textDocument/implementation` (resolving `trait`/`struct`/method implementations across workspace `.ind` files).
 - 2026-12-01: Added LSP `textDocument/selectionRange` (nested identifier -> line -> brace block -> item -> document ranges) and `textDocument/codeLens` (`▶ Run test` on `#[test]` functions and `▶ Run` on `fn main()`).

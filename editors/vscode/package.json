@@ -1,0 +1,61 @@
+{
+  "name": "indra-lang",
+  "displayName": "IND-RA Language Support",
+  "description": "Syntax highlighting, LSP integration, and test/run commands for the IND-RA programming language.",
+  "version": "0.1.0",
+  "publisher": "indra-lang",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:indra",
+    "workspaceContains:indra.toml"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "indra",
+        "aliases": [
+          "IND-RA",
+          "indra"
+        ],
+        "extensions": [
+          ".ind"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "indra",
+        "scopeName": "source.indra",
+        "path": "./syntaxes/indra.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "indra.runTest",
+        "title": "IND-RA: Run Test"
+      },
+      {
+        "command": "indra.runMain",
+        "title": "IND-RA: Run File"
+      }
+    ],
+    "configuration": {
+      "title": "IND-RA",
+      "properties": {
+        "indra.serverPath": {
+          "type": "string",
+          "default": "indra",
+          "description": "Path to the indra CLI binary."
+        }
+      }
+    }
+  }
+}
+

@@ -1,0 +1,126 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "IND-RA",
+  "scopeName": "source.indra",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#numbers" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.annotation.indra",
+          "match": "//@.*$"
+        },
+        {
+          "name": "comment.line.documentation.indra",
+          "match": "///.*$"
+        },
+        {
+          "name": "comment.line.double-slash.indra",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.indra",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.indra",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            { "include": "#interpolation" },
+            { "name": "constant.character.escape.indra", "match": "\\\\." }
+          ]
+        },
+        {
+          "name": "string.quoted.double.indra",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "include": "#interpolation" },
+            { "name": "constant.character.escape.indra", "match": "\\\\." }
+          ]
+        }
+      ]
+    },
+    "interpolation": {
+      "name": "meta.embedded.line.indra",
+      "begin": "\\{",
+      "end": "\\}",
+      "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.indra" } },
+      "endCaptures": { "0": { "name": "punctuation.section.embedded.end.indra" } },
+      "patterns": [
+        { "include": "$self" }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.indra",
+          "match": "\\b(if|else|match|while|for|of|in|loop|break|continue|return|defer)\\b"
+        },
+        {
+          "name": "keyword.declaration.indra",
+          "match": "\\b(fn|let|mut|struct|enum|trait|impl|import)\\b"
+        },
+        {
+          "name": "constant.language.boolean.indra",
+          "match": "\\b(true|false)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.indra",
+          "match": "\\b(Int|Float|Bool|String|Unit|Option|Result|List|Map|Set|Task|Channel|TcpListener|TcpStream)\\b"
+        },
+        {
+          "name": "entity.name.type.indra",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.indra",
+          "match": "\\b[0-9]+\\.[0-9]+\\b"
+        },
+        {
+          "name": "constant.numeric.integer.indra",
+          "match": "\\b[0-9]+\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.indra",
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.indra",
+          "match": "(\\||\\|>|=>|==|!=|<=|>=|&&|\\|\\||[+\\-*/%<>=!?])"
+        }
+      ]
+    }
+  }
+}
+

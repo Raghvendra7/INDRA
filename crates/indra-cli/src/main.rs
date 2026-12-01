@@ -1095,4 +1095,22 @@ mod tests {
         }
         assert!(count >= 10, "expected >= 10 proposed tests, ran {count}");
     }
+
+    #[test]
+    fn vscode_extension_files_are_valid() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../editors/vscode");
+        let pkg = fs::read_to_string(root.join("package.json")).expect("package.json");
+        let lang_cfg =
+            fs::read_to_string(root.join("language-configuration.json")).expect("lang cfg");
+        let grammar =
+            fs::read_to_string(root.join("syntaxes/indra.tmLanguage.json")).expect("tmLanguage");
+        let ext_js = fs::read_to_string(root.join("extension.js")).expect("extension.js");
+
+        assert!(pkg.contains("\"id\": \"indra\""));
+        assert!(pkg.contains("\"indra.runTest\""));
+        assert!(pkg.contains("\"indra.runMain\""));
+        assert!(lang_cfg.contains("\"lineComment\": \"//\""));
+        assert!(grammar.contains("\"scopeName\": \"source.indra\""));
+        assert!(ext_js.contains("[\"lsp\"]"));
+    }
 }

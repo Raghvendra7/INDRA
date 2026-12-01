@@ -412,55 +412,6 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                 let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
                 write_message(writer, &resp)?;
             }
-            Some("textDocument/didSave") => {
-                if let Some(uri) = extract_json_str(&body, "uri") {
-                    let text = extract_json_str(&body, "text").or_else(|| {
-                        uri_to_path(&uri).and_then(|p| std::fs::read_to_string(p).ok())
-                    });
-                    if let Some(src) = text {
-                        docs.insert(uri.clone(), src.clone());
-                        let diags = collect_lsp_diagnostics(&src);
-                        let notif = format!(
-                            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[{}]}}}}",
-                            escape_json(&uri),
-                            diags.join(",")
-                        );
-                        write_message(writer, &notif)?;
-                    }
-                }
-            }
-            Some("textDocument/didClose") => {
-                if let Some(uri) = extract_json_str(&body, "uri") {
-                    docs.remove(&uri);
-                    let notif = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[]}}}}",
-                        escape_json(&uri)
-                    );
-                    write_message(writer, &notif)?;
-                }
-            }
-            Some("workspace/didChangeWatchedFiles") => {
-                for (uri, src) in &docs {
-                    let diags = collect_lsp_diagnostics(src);
-                    let notif = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[{}]}}}}",
-                        escape_json(uri),
-                        diags.join(",")
-                    );
-                    write_message(writer, &notif)?;
-                }
-            }
-            Some("textDocument/documentLink") => {
-                let id_str = id.unwrap_or_else(|| "null".to_string());
-                let result = extract_json_str(&body, "uri")
-                    .and_then(|uri| {
-                        docs.get(&uri)
-                            .map(|src| document_links_for_doc(&uri, src))
-                    })
-                    .unwrap_or_else(|| "[]".to_string());
-                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
-                write_message(writer, &resp)?;
-            }
             _ => {
                 if let Some(id_str) = id {
                     let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":null}}");
