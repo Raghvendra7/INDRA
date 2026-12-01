@@ -31,7 +31,7 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                 }
                 let id_str = id.unwrap_or_else(|| "null".to_string());
                 let resp = format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"codeActionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]}},\"full\":true}},\"inlayHintProvider\":true,\"foldingRangeProvider\":true,\"documentHighlightProvider\":true,\"callHierarchyProvider\":true}}}}}}"
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"codeActionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]}},\"full\":true}},\"inlayHintProvider\":true,\"foldingRangeProvider\":true,\"documentHighlightProvider\":true,\"callHierarchyProvider\":true,\"selectionRangeProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}}}}}}}}"
                 );
                 write_message(writer, &resp)?;
             }
@@ -302,6 +302,30 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                 let id_str = id.unwrap_or_else(|| "null".to_string());
                 let result = extract_json_str(&body, "name")
                     .map(|name| outgoing_calls(&docs, workspace_root.as_deref(), &name))
+                    .unwrap_or_else(|| "[]".to_string());
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/selectionRange") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = match (
+                    extract_json_str(&body, "uri"),
+                    extract_json_usize(&body, "line"),
+                    extract_json_usize(&body, "character"),
+                ) {
+                    (Some(uri), Some(line), Some(ch)) => docs
+                        .get(&uri)
+                        .map(|src| selection_ranges_at(src, line, ch))
+                        .unwrap_or_else(|| "[]".to_string()),
+                    _ => "[]".to_string(),
+                };
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/codeLens") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = extract_json_str(&body, "uri")
+                    .and_then(|uri| docs.get(&uri).map(|src| code_lenses_for_doc(&uri, src)))
                     .unwrap_or_else(|| "[]".to_string());
                 let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
                 write_message(writer, &resp)?;
@@ -1449,6 +1473,118 @@ fn outgoing_calls(
     format!("[{}]", entries.join(","))
 }
 
+fn span_contains(sp: Span, line1: usize, col1: usize) -> bool {
+    let after_start = line1 > sp.start.line || (line1 == sp.start.line && col1 >= sp.start.col);
+    let before_end = line1 < sp.end.line || (line1 == sp.end.line && col1 <= sp.end.col);
+    after_start && before_end
+}
+
+fn selection_ranges_at(src: &str, line0: usize, char0: usize) -> String {
+    use ind_syntax::lexer::TokenKind;
+    let line1 = line0 + 1;
+    let col1 = char0 + 1;
+    let mut candidates: Vec<(usize, usize, usize, usize)> = Vec::new();
+
+    if let Some((_, start, end)) = word_range_at(src, line0, char0) {
+        candidates.push((line0, start, line0, end));
+    }
+    if let Some(line_str) = src.lines().nth(line0) {
+        let len = line_str.chars().count();
+        if len > 0 {
+            candidates.push((line0, 0, line0, len));
+        }
+    }
+    if let Ok(tokens) = ind_syntax::lexer::lex(src) {
+        let mut stack: Vec<Span> = Vec::new();
+        for tok in tokens {
+            match tok.kind {
+                TokenKind::LBrace => stack.push(tok.span),
+                TokenKind::RBrace => {
+                    if let Some(open_sp) = stack.pop() {
+                        let block_sp = Span::new(open_sp.start, tok.span.end);
+                        if span_contains(block_sp, line1, col1) {
+                            candidates.push((
+                                block_sp.start.line.saturating_sub(1),
+                                block_sp.start.col.saturating_sub(1),
+                                block_sp.end.line.saturating_sub(1),
+                                block_sp.end.col.saturating_sub(1),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Ok(prog) = ind_syntax::parse(src) {
+        for item in &prog.items {
+            let sp = match item {
+                Item::Fn(f) => f.span,
+                Item::Struct(s) => s.span,
+                Item::Enum(e) => e.span,
+                Item::Trait(t) => t.span,
+                Item::Impl(i) => i.span,
+                Item::Import(i) => i.span,
+            };
+            if span_contains(sp, line1, col1) {
+                candidates.push((
+                    sp.start.line.saturating_sub(1),
+                    sp.start.col.saturating_sub(1),
+                    sp.end.line.saturating_sub(1),
+                    sp.end.col.saturating_sub(1),
+                ));
+            }
+        }
+    }
+    let last_line = src.lines().count().saturating_sub(1);
+    let last_col = src.lines().last().map(|l| l.chars().count()).unwrap_or(0);
+    candidates.push((0, 0, last_line, last_col));
+
+    candidates.sort_by_key(|&(sl, sc, el, ec)| (el.saturating_sub(sl), ec.saturating_sub(sc)));
+    candidates.dedup();
+
+    let mut current: Option<String> = None;
+    for (sl, sc, el, ec) in candidates.into_iter().rev() {
+        let range = format!(
+            "{{\"start\":{{\"line\":{sl},\"character\":{sc}}},\"end\":{{\"line\":{el},\"character\":{ec}}}}}"
+        );
+        current = Some(match current {
+            Some(parent) => format!("{{\"range\":{range},\"parent\":{parent}}}"),
+            None => format!("{{\"range\":{range}}}"),
+        });
+    }
+    match current {
+        Some(node) => format!("[{node}]"),
+        None => "[]".to_string(),
+    }
+}
+
+fn code_lenses_for_doc(uri: &str, src: &str) -> String {
+    let Ok(prog) = ind_syntax::parse(src) else {
+        return "[]".to_string();
+    };
+    let mut lenses = Vec::new();
+    for item in &prog.items {
+        if let Item::Fn(f) = item {
+            if f.is_test {
+                lenses.push(format!(
+                    "{{\"range\":{},\"command\":{{\"title\":\"▶ Run test\",\"command\":\"indra.runTest\",\"arguments\":[\"{}\",\"{}\"]}}}}",
+                    format_lsp_range(f.name_span),
+                    escape_json(uri),
+                    escape_json(&f.name)
+                ));
+            } else if f.name == "main" {
+                lenses.push(format!(
+                    "{{\"range\":{},\"command\":{{\"title\":\"▶ Run\",\"command\":\"indra.runMain\",\"arguments\":[\"{}\"]}}}}",
+                    format_lsp_range(f.name_span),
+                    escape_json(uri)
+                ));
+            }
+        }
+    }
+    format!("[{}]", lenses.join(","))
+}
+
 fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
     uri.strip_prefix("file://").map(std::path::PathBuf::from)
 }
@@ -2272,5 +2408,28 @@ mod tests {
         assert!(text.contains("\"kind\":1"));
         assert!(text.contains("\"from\":{\"name\":\"main\""));
         assert!(text.contains("\"to\":{\"name\":\"leaf\""));
+    }
+
+    #[test]
+    fn lsp_selection_range_and_code_lens() {
+        let open = r##"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///lens.ind","text":"#[test]\nfn test_one() {\n    let x = 1\n}\nfn main() {\n    print(1)\n}"}}}"##;
+        let sel_req = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/selectionRange","params":{"textDocument":{"uri":"file:///lens.ind"},"positions":[{"line":2,"character":8}]}}"#;
+        let lens_req = r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/codeLens","params":{"textDocument":{"uri":"file:///lens.ind"}}}"#;
+        let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+        let input = format!(
+            "{}{}{}{}",
+            frame(open),
+            frame(sel_req),
+            frame(lens_req),
+            frame(exit)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"parent\":"));
+        assert!(text.contains("Run test"));
+        assert!(text.contains("indra.runTest"));
+        assert!(text.contains("indra.runMain"));
     }
 }
