@@ -13,6 +13,7 @@ pub struct DebugFrame {
     pub fn_name: String,
     pub block: usize,
     pub stmt_idx: usize,
+    pub line: usize,
     pub locals: Vec<(String, String)>,
 }
 
@@ -101,10 +102,12 @@ impl<'a, 'd> MirInterp<'a, 'd> {
                             }
                         }
                     }
+                    let line = block.stmt_lines.get(stmt_idx).copied().unwrap_or(0);
                     let frame = DebugFrame {
                         fn_name: func.name.clone(),
                         block: bb,
                         stmt_idx,
+                        line,
                         locals: live,
                     };
                     if hook(&frame) == DebugControl::Stop {

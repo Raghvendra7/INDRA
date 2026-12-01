@@ -251,6 +251,7 @@ pub enum Terminator {
 pub struct BasicBlock {
     pub id: BlockId,
     pub stmts: Vec<MirStmt>,
+    pub stmt_lines: Vec<usize>,
     pub term: Terminator,
 }
 

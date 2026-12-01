@@ -419,6 +419,7 @@ struct FnLowerer<'a> {
     rc_scopes: Vec<Vec<LocalId>>,
     defer_scopes: Vec<Vec<Expr>>,
     loop_stack: Vec<(BlockId, BlockId)>,
+    current_line: usize,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -434,6 +435,7 @@ impl<'a> FnLowerer<'a> {
             rc_scopes: vec![Vec::new()],
             defer_scopes: vec![Vec::new()],
             loop_stack: Vec::new(),
+            current_line: 0,
         };
         let entry = fl.new_block();
         fl.current_bb = entry;
@@ -445,6 +447,7 @@ impl<'a> FnLowerer<'a> {
         self.blocks.push(BasicBlock {
             id,
             stmts: Vec::new(),
+            stmt_lines: Vec::new(),
             term: Terminator::Unreachable,
         });
         id
@@ -457,7 +460,9 @@ impl<'a> FnLowerer<'a> {
 
     fn push_stmt(&mut self, stmt: MirStmt) {
         if !self.terminated {
-            self.blocks[self.current_bb.0].stmts.push(stmt);
+            let bb = &mut self.blocks[self.current_bb.0];
+            bb.stmts.push(stmt);
+            bb.stmt_lines.push(self.current_line);
         }
     }
 
@@ -655,6 +660,24 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
+        let prev_line = self.current_line;
+        self.current_line = match stmt {
+            Stmt::Let { span, .. }
+            | Stmt::LetStruct { span, .. }
+            | Stmt::Assign { span, .. }
+            | Stmt::Return { span, .. }
+            | Stmt::While { span, .. }
+            | Stmt::For { span, .. }
+            | Stmt::Loop { span, .. } => span.start.line,
+            Stmt::Break(sp) | Stmt::Continue(sp) => sp.start.line,
+            Stmt::Expr(_) | Stmt::Defer(_) => prev_line,
+        };
+        let res = self.lower_stmt_inner(stmt);
+        self.current_line = prev_line;
+        res
+    }
+
+    fn lower_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), String> {
         match stmt {
             Stmt::Let {
                 name, ty, value, ..

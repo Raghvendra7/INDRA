@@ -202,7 +202,7 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("main.ind");
-                let fn_name = sess
+                let (fn_name, live_line) = sess
                     .sync
                     .as_ref()
                     .and_then(|s| {
@@ -210,10 +210,14 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                             .unwrap()
                             .live_frame
                             .as_ref()
-                            .map(|f| f.fn_name.clone())
+                            .map(|f| (f.fn_name.clone(), f.line))
                     })
-                    .unwrap_or_else(|| "main".to_string());
-                let line = sess.current_line.max(1);
+                    .unwrap_or_else(|| ("main".to_string(), 0));
+                let line = if live_line > 0 {
+                    live_line
+                } else {
+                    sess.current_line.max(1)
+                };
                 let body_str = format!(
                     "{{\"stackFrames\":[{{\"id\":1,\"name\":\"{}\",\"source\":{{\"name\":\"{}\",\"path\":\"{}\"}},\"line\":{line},\"column\":1}}],\"totalFrames\":1}}",
                     escape_json(&fn_name),
@@ -302,6 +306,12 @@ fn start_debug_worker(sess: &mut DebugSession) {
     };
     let args = sess.program_args.clone();
     let stop_on_entry = sess.stop_on_entry;
+    let bp_lines: Vec<usize> = sess
+        .program_path
+        .as_deref()
+        .and_then(|p| sess.breakpoints.get(p))
+        .cloned()
+        .unwrap_or_default();
     let sync = Arc::new((
         Mutex::new(SyncState {
             step_once: stop_on_entry,
@@ -353,9 +363,19 @@ fn start_debug_worker(sess: &mut DebugSession) {
                 return;
             }
         };
+        let mut last_bp_line: Option<usize> = None;
         let res = ind_interp::run_mir_debug(&mir, &args, |frame| {
             let mut st = lock.lock().unwrap();
-            if st.step_once {
+            let hit_bp = frame.line > 0
+                && bp_lines.contains(&frame.line)
+                && last_bp_line != Some(frame.line);
+            if frame.line > 0 && last_bp_line.is_some_and(|l| l != frame.line) {
+                last_bp_line = None;
+            }
+            if st.step_once || hit_bp {
+                if hit_bp {
+                    last_bp_line = Some(frame.line);
+                }
                 st.paused = true;
                 st.resume = ResumeMode::None;
                 st.live_frame = Some(frame.clone());
@@ -684,6 +704,58 @@ mod tests {
         assert!(text.contains("\"result\":\"42\""));
         assert!(text.contains("\"event\":\"exited\",\"body\":{\"exitCode\":0}"));
         assert!(text.contains("\"event\":\"terminated\""));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dap_hits_line_breakpoint_without_stop_on_entry() {
+        let dir = std::env::temp_dir().join(format!("indra_dap_bp_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let prog = dir.join("bp.ind");
+        std::fs::write(
+            &prog,
+            "fn main() {\n    let ans = 42\n    let y = ans + 1\n}\n",
+        )
+        .expect("write prog");
+        let prog_str = prog.to_string_lossy();
+
+        let init = r#"{"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"indra"}}"#;
+        let launch = format!(
+            "{{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{{\"program\":\"{}\",\"stopOnEntry\":false}}}}",
+            prog_str
+        );
+        let bps = format!(
+            "{{\"seq\":3,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{{\"source\":{{\"path\":\"{}\"}},\"lines\":[3]}}}}",
+            prog_str
+        );
+        let cfg = r#"{"seq":4,"type":"request","command":"configurationDone"}"#;
+        let stack =
+            r#"{"seq":5,"type":"request","command":"stackTrace","arguments":{"threadId":1}}"#;
+        let eval = r#"{"seq":6,"type":"request","command":"evaluate","arguments":{"expression":"ans","frameId":1}}"#;
+        let cont = r#"{"seq":7,"type":"request","command":"continue","arguments":{"threadId":1}}"#;
+        let disc = r#"{"seq":8,"type":"request","command":"disconnect"}"#;
+
+        let input = format!(
+            "{}{}{}{}{}{}{}{}",
+            frame(init),
+            frame(&launch),
+            frame(&bps),
+            frame(cfg),
+            frame(stack),
+            frame(eval),
+            frame(cont),
+            frame(disc)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("dap serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"reason\":\"breakpoint\""));
+        assert!(text.contains("\"line\":3"));
+        assert!(text.contains("\"result\":\"42\""));
+        assert!(text.contains("\"event\":\"exited\",\"body\":{\"exitCode\":0}"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
