@@ -31,7 +31,7 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                 }
                 let id_str = id.unwrap_or_else(|| "null".to_string());
                 let resp = format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"codeActionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]}},\"full\":true}},\"inlayHintProvider\":true,\"foldingRangeProvider\":true,\"documentHighlightProvider\":true,\"callHierarchyProvider\":true,\"selectionRangeProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}}}}}}}}"
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"codeActionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]}},\"full\":true}},\"inlayHintProvider\":true,\"foldingRangeProvider\":true,\"documentHighlightProvider\":true,\"callHierarchyProvider\":true,\"selectionRangeProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}},\"typeDefinitionProvider\":true,\"implementationProvider\":true}}}}}}"
                 );
                 write_message(writer, &resp)?;
             }
@@ -327,6 +327,42 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                 let result = extract_json_str(&body, "uri")
                     .and_then(|uri| docs.get(&uri).map(|src| code_lenses_for_doc(&uri, src)))
                     .unwrap_or_else(|| "[]".to_string());
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/typeDefinition") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = match (
+                    extract_json_str(&body, "uri"),
+                    extract_json_usize(&body, "line"),
+                    extract_json_usize(&body, "character"),
+                ) {
+                    (Some(uri), Some(line), Some(ch)) => docs
+                        .get(&uri)
+                        .and_then(|src| {
+                            type_definition_at(&docs, workspace_root.as_deref(), src, line, ch)
+                        })
+                        .unwrap_or_else(|| "null".to_string()),
+                    _ => "null".to_string(),
+                };
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/implementation") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = match (
+                    extract_json_str(&body, "uri"),
+                    extract_json_usize(&body, "line"),
+                    extract_json_usize(&body, "character"),
+                ) {
+                    (Some(uri), Some(line), Some(ch)) => docs
+                        .get(&uri)
+                        .map(|src| {
+                            implementations_at(&docs, workspace_root.as_deref(), src, line, ch)
+                        })
+                        .unwrap_or_else(|| "[]".to_string()),
+                    _ => "[]".to_string(),
+                };
                 let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
                 write_message(writer, &resp)?;
             }
@@ -1585,6 +1621,182 @@ fn code_lenses_for_doc(uri: &str, src: &str) -> String {
     format!("[{}]", lenses.join(","))
 }
 
+fn named_type_from_expr(ty: &ind_syntax::ast::TypeExpr) -> Option<String> {
+    match ty {
+        ind_syntax::ast::TypeExpr::Named { name, args, .. } => {
+            if matches!(
+                name.as_str(),
+                "Option" | "Result" | "List" | "Task" | "Channel"
+            ) {
+                args.first().and_then(named_type_from_expr)
+            } else {
+                Some(name.clone())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn infer_var_type_in_block(
+    block: &ind_syntax::ast::Block,
+    ident: &str,
+    fn_rets: &HashMap<String, String>,
+) -> Option<String> {
+    use ind_syntax::ast::{Expr, Stmt};
+    for stmt in &block.stmts {
+        if let Stmt::Let {
+            name, ty, value, ..
+        } = stmt
+        {
+            if name == ident {
+                if let Some(texpr) = ty {
+                    if let Some(tname) = named_type_from_expr(texpr) {
+                        return Some(tname);
+                    }
+                }
+                match value {
+                    Expr::StructLit { name: sname, .. } => return Some(sname.clone()),
+                    Expr::Call { callee, .. } => {
+                        if let Expr::Ident(cname, _) = callee.as_ref() {
+                            if let Some(ret) = fn_rets.get(cname) {
+                                return Some(ret.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+fn type_definition_at(
+    docs: &HashMap<String, String>,
+    workspace_root: Option<&std::path::Path>,
+    src: &str,
+    line0: usize,
+    char0: usize,
+) -> Option<String> {
+    let ident = word_at(src, line0, char0)?;
+    let sources = all_workspace_sources(docs, workspace_root);
+    let mut fn_rets = HashMap::new();
+    for (_, s) in &sources {
+        if let Ok(prog) = ind_syntax::parse(s) {
+            for item in &prog.items {
+                if let Item::Fn(f) = item {
+                    if let Some(ret) = &f.ret_type {
+                        if let Some(tname) = named_type_from_expr(ret) {
+                            fn_rets.insert(f.name.clone(), tname);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut target_type = None;
+    if let Ok(prog) = ind_syntax::parse(src) {
+        for item in &prog.items {
+            match item {
+                Item::Fn(f) => {
+                    for p in &f.params {
+                        if p.name == ident {
+                            target_type = named_type_from_expr(&p.ty);
+                        }
+                    }
+                    if target_type.is_none() {
+                        target_type = infer_var_type_in_block(&f.body, &ident, &fn_rets);
+                    }
+                }
+                Item::Struct(s) => {
+                    for field in &s.fields {
+                        if field.name == ident {
+                            target_type = named_type_from_expr(&field.ty);
+                        }
+                    }
+                }
+                Item::Impl(imp) => {
+                    for m in &imp.methods {
+                        for p in &m.params {
+                            if p.name == ident {
+                                target_type = named_type_from_expr(&p.ty);
+                            }
+                        }
+                        if target_type.is_none() {
+                            target_type = infer_var_type_in_block(&m.body, &ident, &fn_rets);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if target_type.is_some() {
+                break;
+            }
+        }
+    }
+    let type_name = target_type.unwrap_or(ident);
+    for (u, s) in sources {
+        if let Ok(prog) = ind_syntax::parse(&s) {
+            for item in &prog.items {
+                let sp = match item {
+                    Item::Struct(st) if st.name == type_name => Some(st.span),
+                    Item::Enum(en) if en.name == type_name => Some(en.span),
+                    Item::Trait(tr) if tr.name == type_name => Some(tr.span),
+                    _ => None,
+                };
+                if let Some(span) = sp {
+                    return Some(format!(
+                        "{{\"uri\":\"{}\",\"range\":{}}}",
+                        escape_json(&u),
+                        format_lsp_range(span)
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn implementations_at(
+    docs: &HashMap<String, String>,
+    workspace_root: Option<&std::path::Path>,
+    src: &str,
+    line0: usize,
+    char0: usize,
+) -> String {
+    let Some(ident) = word_at(src, line0, char0) else {
+        return "[]".to_string();
+    };
+    let mut locs = Vec::new();
+    for (u, s) in all_workspace_sources(docs, workspace_root) {
+        if let Ok(prog) = ind_syntax::parse(&s) {
+            for item in &prog.items {
+                if let Item::Impl(imp) = item {
+                    if imp.trait_name.as_deref() == Some(ident.as_str()) || imp.target == ident {
+                        locs.push(format!(
+                            "{{\"uri\":\"{}\",\"range\":{}}}",
+                            escape_json(&u),
+                            format_lsp_range(imp.span)
+                        ));
+                    } else {
+                        for m in &imp.methods {
+                            if m.name == ident {
+                                locs.push(format!(
+                                    "{{\"uri\":\"{}\",\"range\":{}}}",
+                                    escape_json(&u),
+                                    format_lsp_range(m.name_span)
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    format!("[{}]", locs.join(","))
+}
+
 fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
     uri.strip_prefix("file://").map(std::path::PathBuf::from)
 }
@@ -2431,5 +2643,30 @@ mod tests {
         assert!(text.contains("Run test"));
         assert!(text.contains("indra.runTest"));
         assert!(text.contains("indra.runMain"));
+    }
+
+    #[test]
+    fn lsp_type_definition_and_implementation() {
+        let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///td.ind","text":"trait Show { fn show(self): String }\nstruct Boxed { val: Int }\nimpl Show for Boxed {\n    fn show(self): String { \"boxed\" }\n}\nfn main() {\n    let b = Boxed { val: 1 }\n    print(b.show())\n}"}}}"#;
+        let td_req = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/typeDefinition","params":{"textDocument":{"uri":"file:///td.ind"},"position":{"line":7,"character":10}}}"#;
+        let impl_req = r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/implementation","params":{"textDocument":{"uri":"file:///td.ind"},"position":{"line":0,"character":6}}}"#;
+        let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+        let input = format!(
+            "{}{}{}{}",
+            frame(open),
+            frame(td_req),
+            frame(impl_req),
+            frame(exit)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains(
+            "\"uri\":\"file:///td.ind\",\"range\":{\"start\":{\"line\":1,\"character\":0}"
+        ));
+        assert!(text.contains(
+            "\"uri\":\"file:///td.ind\",\"range\":{\"start\":{\"line\":2,\"character\":0}"
+        ));
     }
 }
