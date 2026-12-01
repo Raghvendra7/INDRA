@@ -9,13 +9,14 @@ All Core 0 (Levels 0-7) + M3 + M4 + M5 stdlib/DX milestones complete and merged 
 - Language features: `|>` pipe operator, `defer`, multi-file & package `import` (`indra.toml` + `indra.lock` + semver `^`/`~`/`>=`/`=` + registry index), `Float` ops, generic `struct`/`enum`/`fn`, `impl` methods, named/default args, multi-line `"""..."""` strings, `trait` + `impl Trait for Type`, struct destructuring `let`, `match` guards (`if cond =>`), first-class closures with captures (`fn(T): R`, `|x: T| expr`, `|| expr`), and concurrency (`spawn`, `Task<T>`, `Channel<T>`).
 
 ## Current level / pass count
-- Level: 7 + M3–M33 (DAP `setVariable` live local mutation & `dataBreakpointInfo`/`setDataBreakpoints` data watchpoints)
+- Level: 7 + M3–M34 (DAP `setExceptionBreakpoints` & `exceptionInfo` on `panic`/`Err`)
 - Conformance: 21/21 (run + diagnostics), 17/17 (native C11 build), 28/28 proposed tests (`18`–`45` in both run and build modes)
 
 ## Next step
-M34+ next options: Cranelift/LLVM native backend or `indra` debugger exception breakpoints (`setExceptionBreakpoints` on `panic` / `Err`).
+M35+ next options: Cranelift/LLVM native backend or `indra` DAP `restart` / `terminateThreads` + `loadedSources`.
 
 ## Log
+- 2026-12-01: Added `exception` metadata to `ind_interp::DebugFrame` for `MirStmt::Panic` and `Rvalue::ResultErr`, plus `setExceptionBreakpoints` (`"panic"` / `"err"` filters) and `exceptionInfo` in `indra dap` (`dap::tests::dap_exception_breakpoint_on_panic`).
 - 2026-12-01: Added live `setVariable` local mutation (`parse_debug_value` in `ind-interp`) and `dataBreakpointInfo` / `setDataBreakpoints` write watchpoints (`"reason": "data breakpoint"`) in `indra dap` (`dap::tests::dap_set_variable_and_data_watchpoint`).
 - 2026-12-01: Added `supportsConditionalBreakpoints` + `supportsHitConditionalBreakpoints` in `indra dap` (`eval_bp_condition`, `parse_source_breakpoints`, `dap::tests::dap_conditional_breakpoint`) and registered the `"indra"` DAP debugger in `editors/vscode/package.json` and `editors/vscode/extension.js`.
 - 2026-12-01: Added `DebugCallFrame` call-stack tracking in `ind-interp` (`call_fn_inner`), multi-frame `stackTrace` + per-frame `scopes`/`variables`/`evaluate` in `indra dap`, and depth-aware source-line `next` (`StepOver`), `stepIn`, and `stepOut` (`dap::tests::dap_multiframe_stack_and_step_out`).

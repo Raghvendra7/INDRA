@@ -23,6 +23,7 @@ pub struct DebugFrame {
     pub line: usize,
     pub locals: Vec<(String, String)>,
     pub stack: Vec<DebugCallFrame>,
+    pub exception: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +170,23 @@ impl<'a, 'd> MirInterp<'a, 'd> {
                     }
                     let stack: Vec<DebugCallFrame> =
                         self.debug_stack.iter().rev().cloned().collect();
+                    let exception = match stmt {
+                        MirStmt::Panic(op) => {
+                            let msg = self
+                                .eval_op(op, &locals)
+                                .map(|v| format!("{v}"))
+                                .unwrap_or_else(|_| "panic".to_string());
+                            Some(("panic".to_string(), msg))
+                        }
+                        MirStmt::Assign(_, Rvalue::ResultErr { val, .. }) => {
+                            let msg = self
+                                .eval_op(val, &locals)
+                                .map(|v| format!("{v}"))
+                                .unwrap_or_else(|_| "Err".to_string());
+                            Some(("err".to_string(), msg))
+                        }
+                        _ => None,
+                    };
                     let frame = DebugFrame {
                         fn_name: func.name.clone(),
                         block: bb,
@@ -176,6 +194,7 @@ impl<'a, 'd> MirInterp<'a, 'd> {
                         line,
                         locals: live,
                         stack,
+                        exception,
                     };
                     if let Some(hook) = self.debug.as_deref_mut() {
                         let mut mutations = Vec::new();

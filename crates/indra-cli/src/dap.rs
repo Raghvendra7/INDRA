@@ -39,6 +39,8 @@ struct SyncState {
     live_frame: Option<DebugFrame>,
     pending_sets: Vec<(String, String)>,
     watch_vars: Vec<String>,
+    exception_filters: Vec<String>,
+    last_exception: Option<(String, String)>,
 }
 
 impl Default for SyncState {
@@ -56,6 +58,8 @@ impl Default for SyncState {
             live_frame: None,
             pending_sets: Vec::new(),
             watch_vars: Vec::new(),
+            exception_filters: Vec::new(),
+            last_exception: None,
         }
     }
 }
@@ -77,6 +81,7 @@ struct DebugSession {
     stop_on_entry: bool,
     breakpoints: HashMap<String, Vec<LineBreakpoint>>,
     watch_vars: Vec<String>,
+    exception_filters: Vec<String>,
     current_line: usize,
     terminated: bool,
     sync: Option<Arc<(Mutex<SyncState>, Condvar)>>,
@@ -143,7 +148,7 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                     req_seq,
                     "initialize",
                     true,
-                    "{\"supportsConfigurationDoneRequest\":true,\"supportsEvaluateForHovers\":true,\"supportsConditionalBreakpoints\":true,\"supportsHitConditionalBreakpoints\":true,\"supportsSetVariable\":true,\"supportsDataBreakpoints\":true,\"supportsFunctionBreakpoints\":false,\"supportsStepBack\":false}",
+                    "{\"supportsConfigurationDoneRequest\":true,\"supportsEvaluateForHovers\":true,\"supportsConditionalBreakpoints\":true,\"supportsHitConditionalBreakpoints\":true,\"supportsSetVariable\":true,\"supportsDataBreakpoints\":true,\"supportsExceptionInfoRequest\":true,\"exceptionBreakpointFilters\":[{\"filter\":\"panic\",\"label\":\"Panics & assert failures\",\"default\":true},{\"filter\":\"err\",\"label\":\"Result::Err values\",\"default\":false}],\"supportsFunctionBreakpoints\":false,\"supportsStepBack\":false}",
                 )?;
                 sess.send_event(writer, "initialized", "{}")?;
             }
@@ -375,6 +380,40 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                     &format!("{{\"breakpoints\":[{}]}}", resp_bps.join(",")),
                 )?;
             }
+            "setExceptionBreakpoints" => {
+                let filters = extract_json_str_array(&body, "filters");
+                sess.exception_filters = filters.clone();
+                if let Some(sync) = &sess.sync {
+                    sync.0.lock().unwrap().exception_filters = filters;
+                }
+                sess.send_response(
+                    writer,
+                    req_seq,
+                    "setExceptionBreakpoints",
+                    true,
+                    "{\"breakpoints\":[]}",
+                )?;
+            }
+            "exceptionInfo" => {
+                let (eid, msg) = sess
+                    .sync
+                    .as_ref()
+                    .and_then(|s| s.0.lock().unwrap().last_exception.clone())
+                    .unwrap_or_else(|| ("panic".to_string(), "unknown exception".to_string()));
+                sess.send_response(
+                    writer,
+                    req_seq,
+                    "exceptionInfo",
+                    true,
+                    &format!(
+                        "{{\"exceptionId\":\"{}\",\"description\":\"{}\",\"breakMode\":\"always\",\"details\":{{\"message\":\"{}\",\"typeName\":\"{}\"}}}}",
+                        escape_json(&eid),
+                        escape_json(&msg),
+                        escape_json(&msg),
+                        escape_json(&eid)
+                    ),
+                )?;
+            }
             "next" => {
                 sess.current_line += 1;
                 sess.send_response(writer, req_seq, &cmd, true, "{}")?;
@@ -434,6 +473,7 @@ fn start_debug_worker(sess: &mut DebugSession) {
     let args = sess.program_args.clone();
     let stop_on_entry = sess.stop_on_entry;
     let watch_vars = sess.watch_vars.clone();
+    let exception_filters = sess.exception_filters.clone();
     let mut bp_list: Vec<LineBreakpoint> = sess
         .program_path
         .as_deref()
@@ -444,6 +484,7 @@ fn start_debug_worker(sess: &mut DebugSession) {
         Mutex::new(SyncState {
             step_once: stop_on_entry,
             watch_vars,
+            exception_filters,
             ..SyncState::default()
         }),
         Condvar::new(),
@@ -528,6 +569,11 @@ fn start_debug_worker(sess: &mut DebugSession) {
                 }
                 prev_locals.insert(ln.clone(), lv.clone());
             }
+            let hit_exc = frame
+                .exception
+                .as_ref()
+                .filter(|(eid, _)| st.exception_filters.iter().any(|f| f == eid))
+                .cloned();
             let hit_step = if st.step_once {
                 match st.step_target_depth {
                     None => true,
@@ -540,11 +586,16 @@ fn start_debug_worker(sess: &mut DebugSession) {
             } else {
                 false
             };
-            if hit_step || hit_bp || hit_watch {
+            if hit_step || hit_bp || hit_watch || hit_exc.is_some() {
                 if hit_bp {
                     last_bp_line = Some(frame.line);
                 }
-                st.stop_reason = if hit_watch {
+                if let Some(exc) = hit_exc.clone() {
+                    st.last_exception = Some(exc);
+                }
+                st.stop_reason = if hit_exc.is_some() {
+                    "exception".to_string()
+                } else if hit_watch {
                     "data breakpoint".to_string()
                 } else if hit_bp {
                     "breakpoint".to_string()
@@ -794,6 +845,33 @@ fn extract_json_usize_array(json: &str, key: &str) -> Vec<usize> {
     open[..close]
         .split(',')
         .filter_map(|s| s.trim().parse::<usize>().ok())
+        .collect()
+}
+
+fn extract_json_str_array(json: &str, key: &str) -> Vec<String> {
+    let needle = format!("\"{key}\"");
+    let Some(idx) = json.find(&needle) else {
+        return Vec::new();
+    };
+    let after_key = &json[idx + needle.len()..];
+    let Some(colon) = after_key.find(':') else {
+        return Vec::new();
+    };
+    let rest = after_key[colon + 1..].trim_start();
+    let Some(open) = rest.strip_prefix('[') else {
+        return Vec::new();
+    };
+    let Some(close) = open.find(']') else {
+        return Vec::new();
+    };
+    open[..close]
+        .split(',')
+        .filter_map(|s| {
+            let t = s.trim();
+            t.strip_prefix('"')
+                .and_then(|u| u.strip_suffix('"'))
+                .map(str::to_string)
+        })
         .collect()
 }
 
@@ -1235,6 +1313,56 @@ mod tests {
         assert!(text.contains("\"reason\":\"data breakpoint\""));
         assert!(text.contains("\"result\":\"105\""));
         assert!(text.contains("\"event\":\"exited\",\"body\":{\"exitCode\":0}"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dap_exception_breakpoint_on_panic() {
+        let dir = std::env::temp_dir().join(format!("indra_dap_exc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let prog = dir.join("exc.ind");
+        std::fs::write(
+            &prog,
+            "fn main() {\n    let x = 7\n    assert(false, \"boom\")\n}\n",
+        )
+        .expect("write prog");
+        let prog_str = prog.to_string_lossy();
+
+        let init = r#"{"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"indra"}}"#;
+        let launch = format!(
+            "{{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{{\"program\":\"{}\",\"stopOnEntry\":false}}}}",
+            prog_str
+        );
+        let exc_bps = r#"{"seq":3,"type":"request","command":"setExceptionBreakpoints","arguments":{"filters":["panic"]}}"#;
+        let cfg = r#"{"seq":4,"type":"request","command":"configurationDone"}"#;
+        let exc_info =
+            r#"{"seq":5,"type":"request","command":"exceptionInfo","arguments":{"threadId":1}}"#;
+        let eval_x = r#"{"seq":6,"type":"request","command":"evaluate","arguments":{"expression":"x","frameId":1}}"#;
+        let cont = r#"{"seq":7,"type":"request","command":"continue","arguments":{"threadId":1}}"#;
+        let disc = r#"{"seq":8,"type":"request","command":"disconnect"}"#;
+
+        let input = format!(
+            "{}{}{}{}{}{}{}{}",
+            frame(init),
+            frame(&launch),
+            frame(exc_bps),
+            frame(cfg),
+            frame(exc_info),
+            frame(eval_x),
+            frame(cont),
+            frame(disc)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("dap serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"reason\":\"exception\""));
+        assert!(text.contains("\"exceptionId\":\"panic\""));
+        assert!(text.contains("boom"));
+        assert!(text.contains("\"result\":\"7\""));
+        assert!(text.contains("\"event\":\"exited\",\"body\":{\"exitCode\":101}"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
