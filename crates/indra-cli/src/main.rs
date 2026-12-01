@@ -1110,10 +1110,12 @@ mod tests {
         let ext_js = fs::read_to_string(root.join("extension.js")).expect("extension.js");
 
         assert!(pkg.contains("\"id\": \"indra\""));
+        assert!(pkg.contains("\"type\": \"indra\""));
         assert!(pkg.contains("\"indra.runTest\""));
         assert!(pkg.contains("\"indra.runMain\""));
         assert!(lang_cfg.contains("\"lineComment\": \"//\""));
         assert!(grammar.contains("\"scopeName\": \"source.indra\""));
         assert!(ext_js.contains("[\"lsp\"]"));
+        assert!(ext_js.contains("[\"dap\"]"));
     }
 }

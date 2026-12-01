@@ -136,11 +136,6 @@ impl<'a, 'd> MirInterp<'a, 'd> {
                     }
                     let stack: Vec<DebugCallFrame> =
                         self.debug_stack.iter().rev().cloned().collect();
-                    if let Some(top) = self.debug_stack.last_mut() {
-                        top.line = line;
-                        top.locals = live.clone();
-                    }
-                    let stack: Vec<DebugCallFrame> = self.debug_stack.iter().rev().cloned().collect();
                     let frame = DebugFrame {
                         fn_name: func.name.clone(),
                         block: bb,

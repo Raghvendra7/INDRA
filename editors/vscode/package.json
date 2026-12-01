@@ -46,6 +46,43 @@
         "title": "IND-RA: Run File"
       }
     ],
+    "debuggers": [
+      {
+        "type": "indra",
+        "label": "IND-RA Debug",
+        "languages": [
+          "indra"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Path to the .ind file to debug.",
+                "default": "${file}"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Pause on entry before executing main.",
+                "default": false
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "indra",
+            "request": "launch",
+            "name": "Debug IND-RA file",
+            "program": "${file}",
+            "stopOnEntry": false
+          }
+        ]
+      }
+    ],
     "configuration": {
       "title": "IND-RA",
       "properties": {

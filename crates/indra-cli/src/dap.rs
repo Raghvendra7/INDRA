@@ -54,6 +54,14 @@ impl Default for SyncState {
     }
 }
 
+#[derive(Debug, Clone)]
+struct LineBreakpoint {
+    line: usize,
+    condition: Option<String>,
+    hit_count: usize,
+    target_hits: Option<usize>,
+}
+
 #[derive(Default)]
 struct DebugSession {
     seq: usize,
@@ -61,7 +69,7 @@ struct DebugSession {
     program_src: Option<String>,
     program_args: Vec<String>,
     stop_on_entry: bool,
-    breakpoints: HashMap<String, Vec<usize>>,
+    breakpoints: HashMap<String, Vec<LineBreakpoint>>,
     current_line: usize,
     terminated: bool,
     sync: Option<Arc<(Mutex<SyncState>, Condvar)>>,
@@ -128,7 +136,7 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                     req_seq,
                     "initialize",
                     true,
-                    "{\"supportsConfigurationDoneRequest\":true,\"supportsEvaluateForHovers\":true,\"supportsFunctionBreakpoints\":false,\"supportsStepBack\":false}",
+                    "{\"supportsConfigurationDoneRequest\":true,\"supportsEvaluateForHovers\":true,\"supportsConditionalBreakpoints\":true,\"supportsHitConditionalBreakpoints\":true,\"supportsFunctionBreakpoints\":false,\"supportsStepBack\":false}",
                 )?;
                 sess.send_event(writer, "initialized", "{}")?;
             }
@@ -169,12 +177,23 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
             }
             "setBreakpoints" => {
                 let path = extract_json_str(&body, "path").unwrap_or_default();
-                let lines = extract_json_usize_array(&body, "lines");
-                let bp_json: Vec<String> = lines
+                let mut parsed_bps = parse_source_breakpoints(&body);
+                if parsed_bps.is_empty() {
+                    parsed_bps = extract_json_usize_array(&body, "lines")
+                        .into_iter()
+                        .map(|line| LineBreakpoint {
+                            line,
+                            condition: None,
+                            hit_count: 0,
+                            target_hits: None,
+                        })
+                        .collect();
+                }
+                let bp_json: Vec<String> = parsed_bps
                     .iter()
-                    .map(|l| format!("{{\"verified\":true,\"line\":{l}}}"))
+                    .map(|bp| format!("{{\"verified\":true,\"line\":{}}}", bp.line))
                     .collect();
-                sess.breakpoints.insert(path, lines);
+                sess.breakpoints.insert(path, parsed_bps);
                 sess.send_response(
                     writer,
                     req_seq,
@@ -343,7 +362,7 @@ fn start_debug_worker(sess: &mut DebugSession) {
     };
     let args = sess.program_args.clone();
     let stop_on_entry = sess.stop_on_entry;
-    let bp_lines: Vec<usize> = sess
+    let mut bp_list: Vec<LineBreakpoint> = sess
         .program_path
         .as_deref()
         .and_then(|p| sess.breakpoints.get(p))
@@ -404,11 +423,25 @@ fn start_debug_worker(sess: &mut DebugSession) {
         let res = ind_interp::run_mir_debug(&mir, &args, |frame| {
             let mut st = lock.lock().unwrap();
             let depth = frame.stack.len().max(1);
-            let hit_bp = frame.line > 0
-                && bp_lines.contains(&frame.line)
-                && last_bp_line != Some(frame.line);
             if frame.line > 0 && last_bp_line.is_some_and(|l| l != frame.line) {
                 last_bp_line = None;
+            }
+            let mut hit_bp = false;
+            if frame.line > 0 && last_bp_line != Some(frame.line) {
+                for bp in &mut bp_list {
+                    if bp.line == frame.line {
+                        bp.hit_count += 1;
+                        let hit_ok = bp.target_hits.is_none_or(|t| bp.hit_count >= t);
+                        let cond_ok = bp
+                            .condition
+                            .as_deref()
+                            .is_none_or(|c| eval_bp_condition(c, &frame.locals));
+                        if hit_ok && cond_ok {
+                            hit_bp = true;
+                            break;
+                        }
+                    }
+                }
             }
             let hit_step = if st.step_once {
                 match st.step_target_depth {
@@ -704,6 +737,83 @@ fn escape_json(s: &str) -> String {
     out
 }
 
+fn parse_source_breakpoints(json: &str) -> Vec<LineBreakpoint> {
+    let needle = "\"breakpoints\"";
+    let Some(idx) = json.find(needle) else {
+        return Vec::new();
+    };
+    let rest = &json[idx + needle.len()..];
+    let Some(open) = rest.find('[') else {
+        return Vec::new();
+    };
+    let Some(close) = rest[open..].find(']') else {
+        return Vec::new();
+    };
+    let arr = &rest[open + 1..open + close];
+    let mut out = Vec::new();
+    let mut cur = arr;
+    while let Some(obj_start) = cur.find('{') {
+        let Some(obj_end) = cur[obj_start..].find('}') else {
+            break;
+        };
+        let obj = &cur[obj_start..=obj_start + obj_end];
+        if let Some(line) = extract_json_usize(obj, "line") {
+            let condition = extract_json_str(obj, "condition").filter(|s| !s.trim().is_empty());
+            let target_hits =
+                extract_json_str(obj, "hitCondition").and_then(|s| s.trim().parse::<usize>().ok());
+            out.push(LineBreakpoint {
+                line,
+                condition,
+                hit_count: 0,
+                target_hits,
+            });
+        }
+        cur = &cur[obj_start + obj_end + 1..];
+    }
+    out
+}
+
+fn resolve_cond_atom<'a>(tok: &'a str, locals: &'a [(String, String)]) -> &'a str {
+    let t = tok.trim();
+    if let Some((_, val)) = locals.iter().find(|(n, _)| n == t) {
+        return val.as_str();
+    }
+    t.trim_matches('"')
+}
+
+fn eval_bp_condition(cond: &str, locals: &[(String, String)]) -> bool {
+    let c = cond.trim();
+    for (op, cmp) in [
+        ("==", 0i8),
+        ("!=", 1),
+        ("<=", 2),
+        (">=", 3),
+        ("<", 4),
+        (">", 5),
+    ] {
+        if let Some((lhs, rhs)) = c.split_once(op) {
+            let lv = resolve_cond_atom(lhs, locals);
+            let rv = resolve_cond_atom(rhs, locals);
+            if let (Ok(li), Ok(ri)) = (lv.parse::<i64>(), rv.parse::<i64>()) {
+                return match cmp {
+                    0 => li == ri,
+                    1 => li != ri,
+                    2 => li <= ri,
+                    3 => li >= ri,
+                    4 => li < ri,
+                    _ => li > ri,
+                };
+            }
+            return match cmp {
+                0 => lv == rv,
+                1 => lv != rv,
+                _ => false,
+            };
+        }
+    }
+    resolve_cond_atom(c, locals) == "true"
+}
+
 #[cfg(test)]
 mod tests {
     use super::serve;
@@ -886,6 +996,54 @@ mod tests {
         assert!(text.contains("\"name\":\"helper\""));
         assert!(text.contains("\"name\":\"x\",\"value\":\"21\""));
         assert!(text.contains("\"totalFrames\":1"));
+        assert!(text.contains("\"event\":\"exited\",\"body\":{\"exitCode\":0}"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dap_conditional_breakpoint() {
+        let dir = std::env::temp_dir().join(format!("indra_dap_cond_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let prog = dir.join("cond.ind");
+        std::fs::write(
+            &prog,
+            "fn main() {\n    let mut i = 0\n    while i < 5 {\n        let cur = i\n        i = i + 1\n    }\n}\n",
+        )
+        .expect("write prog");
+        let prog_str = prog.to_string_lossy();
+
+        let init = r#"{"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"indra"}}"#;
+        let launch = format!(
+            "{{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{{\"program\":\"{}\",\"stopOnEntry\":false}}}}",
+            prog_str
+        );
+        let bps = format!(
+            "{{\"seq\":3,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{{\"source\":{{\"path\":\"{}\"}},\"breakpoints\":[{{\"line\":4,\"condition\":\"i == 3\"}}]}}}}",
+            prog_str
+        );
+        let cfg = r#"{"seq":4,"type":"request","command":"configurationDone"}"#;
+        let eval = r#"{"seq":5,"type":"request","command":"evaluate","arguments":{"expression":"i","frameId":1}}"#;
+        let cont = r#"{"seq":6,"type":"request","command":"continue","arguments":{"threadId":1}}"#;
+        let disc = r#"{"seq":7,"type":"request","command":"disconnect"}"#;
+
+        let input = format!(
+            "{}{}{}{}{}{}{}",
+            frame(init),
+            frame(&launch),
+            frame(&bps),
+            frame(cfg),
+            frame(eval),
+            frame(cont),
+            frame(disc)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("dap serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"reason\":\"breakpoint\""));
+        assert!(text.contains("\"result\":\"3\""));
         assert!(text.contains("\"event\":\"exited\",\"body\":{\"exitCode\":0}"));
 
         let _ = std::fs::remove_dir_all(&dir);

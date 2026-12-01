@@ -13,6 +13,11 @@ function activate(context) {
   });
 
   context.subscriptions.push(
+    vscode.debug.registerDebugAdapterDescriptorFactory("indra", {
+      createDebugAdapterDescriptor() {
+        return new vscode.DebugAdapterExecutable(serverPath, ["dap"]);
+      },
+    }),
     vscode.commands.registerCommand("indra.runTest", (uri, fnName) => {
       const term = vscode.window.createTerminal("IND-RA Test");
       term.show();
