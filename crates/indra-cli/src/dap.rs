@@ -148,7 +148,7 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                     req_seq,
                     "initialize",
                     true,
-                    "{\"supportsConfigurationDoneRequest\":true,\"supportsEvaluateForHovers\":true,\"supportsConditionalBreakpoints\":true,\"supportsHitConditionalBreakpoints\":true,\"supportsSetVariable\":true,\"supportsDataBreakpoints\":true,\"supportsExceptionInfoRequest\":true,\"exceptionBreakpointFilters\":[{\"filter\":\"panic\",\"label\":\"Panics & assert failures\",\"default\":true},{\"filter\":\"err\",\"label\":\"Result::Err values\",\"default\":false}],\"supportsFunctionBreakpoints\":false,\"supportsStepBack\":false}",
+                    "{\"supportsConfigurationDoneRequest\":true,\"supportsEvaluateForHovers\":true,\"supportsConditionalBreakpoints\":true,\"supportsHitConditionalBreakpoints\":true,\"supportsSetVariable\":true,\"supportsDataBreakpoints\":true,\"supportsExceptionInfoRequest\":true,\"supportsRestartRequest\":true,\"supportsLoadedSourcesRequest\":true,\"supportsTerminateThreadsRequest\":true,\"exceptionBreakpointFilters\":[{\"filter\":\"panic\",\"label\":\"Panics & assert failures\",\"default\":true},{\"filter\":\"err\",\"label\":\"Result::Err values\",\"default\":false}],\"supportsFunctionBreakpoints\":false,\"supportsStepBack\":false}",
                 )?;
                 sess.send_event(writer, "initialized", "{}")?;
             }
@@ -413,6 +413,48 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                         escape_json(&eid)
                     ),
                 )?;
+            }
+            "loadedSources" => {
+                let sources = collect_loaded_sources(&sess);
+                sess.send_response(
+                    writer,
+                    req_seq,
+                    "loadedSources",
+                    true,
+                    &format!("{{\"sources\":[{sources}]}}"),
+                )?;
+            }
+            "restart" => {
+                resume_worker(&sess, ResumeMode::Stop);
+                if let Some(handle) = sess.worker.take() {
+                    let _ = handle.join();
+                }
+                if let Some(path) = sess.program_path.clone() {
+                    if let Ok(src) = std::fs::read_to_string(&path) {
+                        sess.program_src = Some(src);
+                    }
+                }
+                sess.terminated = false;
+                sess.current_line = find_main_line(sess.program_src.as_deref().unwrap_or(""));
+                sess.send_response(writer, req_seq, "restart", true, "{}")?;
+                start_debug_worker(&mut sess);
+                let reason = if sess.stop_on_entry {
+                    "entry"
+                } else {
+                    "breakpoint"
+                };
+                wait_for_pause_or_exit(&mut sess, writer, reason)?;
+            }
+            "terminateThreads" => {
+                resume_worker(&sess, ResumeMode::Stop);
+                if let Some(handle) = sess.worker.take() {
+                    let _ = handle.join();
+                }
+                sess.send_response(writer, req_seq, "terminateThreads", true, "{}")?;
+                if !sess.terminated {
+                    sess.terminated = true;
+                    sess.send_event(writer, "terminated", "{}")?;
+                }
             }
             "next" => {
                 sess.current_line += 1;
@@ -727,6 +769,57 @@ fn find_main_line(src: &str) -> usize {
         }
     }
     1
+}
+
+fn collect_loaded_sources(sess: &DebugSession) -> String {
+    let mut paths: Vec<String> = Vec::new();
+    if let Some(prog_path) = &sess.program_path {
+        paths.push(prog_path.clone());
+        let p = std::path::Path::new(prog_path);
+        if let (Some(dir), Some(src)) = (p.parent(), sess.program_src.as_deref()) {
+            let manifest_info = ind_syntax::manifest::Manifest::find_for_file(p);
+            if let Ok(prog) = ind_syntax::parse(src) {
+                for item in &prog.items {
+                    if let Item::Import(imp) = item {
+                        let rel_name = if imp.path.ends_with(".ind") {
+                            imp.path.clone()
+                        } else {
+                            format!("{}.ind", imp.path)
+                        };
+                        let rel_path = dir.join(&rel_name);
+                        let target = if rel_path.is_file() {
+                            Some(rel_path)
+                        } else if let Some((m_dir, m)) = &manifest_info {
+                            m.resolve_import(m_dir, &imp.path).ok().flatten()
+                        } else {
+                            None
+                        };
+                        if let Some(tp) = target {
+                            let s = tp.to_string_lossy().to_string();
+                            if !paths.contains(&s) {
+                                paths.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    paths
+        .into_iter()
+        .map(|p| {
+            let name = std::path::Path::new(&p)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("main.ind");
+            format!(
+                "{{\"name\":\"{}\",\"path\":\"{}\"}}",
+                escape_json(name),
+                escape_json(&p)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn collect_live_variables(sess: &DebugSession, frame_id: usize) -> String {
@@ -1363,6 +1456,51 @@ mod tests {
         assert!(text.contains("boom"));
         assert!(text.contains("\"result\":\"7\""));
         assert!(text.contains("\"event\":\"exited\",\"body\":{\"exitCode\":101}"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dap_restart_loaded_sources_and_terminate_threads() {
+        let dir = std::env::temp_dir().join(format!("indra_dap_rst_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let helper = dir.join("helper.ind");
+        let prog = dir.join("main.ind");
+        std::fs::write(&helper, "fn ok(): Int { 1 }\n").expect("write helper");
+        std::fs::write(&prog, "import \"helper\"\nfn main() {\n    let a = 5\n}\n")
+            .expect("write prog");
+        let prog_str = prog.to_string_lossy();
+
+        let init = r#"{"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"indra"}}"#;
+        let launch = format!(
+            "{{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{{\"program\":\"{}\",\"stopOnEntry\":true}}}}",
+            prog_str
+        );
+        let cfg = r#"{"seq":3,"type":"request","command":"configurationDone"}"#;
+        let loaded = r#"{"seq":4,"type":"request","command":"loadedSources"}"#;
+        let restart = r#"{"seq":5,"type":"request","command":"restart"}"#;
+        let term = r#"{"seq":6,"type":"request","command":"terminateThreads","arguments":{"threadIds":[1]}}"#;
+        let disc = r#"{"seq":7,"type":"request","command":"disconnect"}"#;
+
+        let input = format!(
+            "{}{}{}{}{}{}{}",
+            frame(init),
+            frame(&launch),
+            frame(cfg),
+            frame(loaded),
+            frame(restart),
+            frame(term),
+            frame(disc)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("dap serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"name\":\"helper.ind\""));
+        assert!(text.contains("\"command\":\"restart\",\"success\":true"));
+        assert!(text.contains("\"command\":\"terminateThreads\",\"success\":true"));
+        assert!(text.contains("\"event\":\"terminated\""));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

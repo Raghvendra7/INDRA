@@ -9,13 +9,14 @@ All Core 0 (Levels 0-7) + M3 + M4 + M5 stdlib/DX milestones complete and merged 
 - Language features: `|>` pipe operator, `defer`, multi-file & package `import` (`indra.toml` + `indra.lock` + semver `^`/`~`/`>=`/`=` + registry index), `Float` ops, generic `struct`/`enum`/`fn`, `impl` methods, named/default args, multi-line `"""..."""` strings, `trait` + `impl Trait for Type`, struct destructuring `let`, `match` guards (`if cond =>`), first-class closures with captures (`fn(T): R`, `|x: T| expr`, `|| expr`), and concurrency (`spawn`, `Task<T>`, `Channel<T>`).
 
 ## Current level / pass count
-- Level: 7 + M3–M34 (DAP `setExceptionBreakpoints` & `exceptionInfo` on `panic`/`Err`)
+- Level: 7 + M3–M35 (DAP `restart`, `terminateThreads`, & `loadedSources`)
 - Conformance: 21/21 (run + diagnostics), 17/17 (native C11 build), 28/28 proposed tests (`18`–`45` in both run and build modes)
 
 ## Next step
-M35+ next options: Cranelift/LLVM native backend or `indra` DAP `restart` / `terminateThreads` + `loadedSources`.
+M36+ next options: Cranelift/LLVM native backend or `indra` DAP `source` / `completions` (debug console autocomplete).
 
 ## Log
+- 2026-12-01: Added DAP `restart`, `terminateThreads`, and `loadedSources` (resolving main + imported `.ind` files via relative paths and `Manifest::find_for_file`) with `dap::tests::dap_restart_loaded_sources_and_terminate_threads`.
 - 2026-12-01: Added `exception` metadata to `ind_interp::DebugFrame` for `MirStmt::Panic` and `Rvalue::ResultErr`, plus `setExceptionBreakpoints` (`"panic"` / `"err"` filters) and `exceptionInfo` in `indra dap` (`dap::tests::dap_exception_breakpoint_on_panic`).
 - 2026-12-01: Added live `setVariable` local mutation (`parse_debug_value` in `ind-interp`) and `dataBreakpointInfo` / `setDataBreakpoints` write watchpoints (`"reason": "data breakpoint"`) in `indra dap` (`dap::tests::dap_set_variable_and_data_watchpoint`).
 - 2026-12-01: Added `supportsConditionalBreakpoints` + `supportsHitConditionalBreakpoints` in `indra dap` (`eval_bp_condition`, `parse_source_breakpoints`, `dap::tests::dap_conditional_breakpoint`) and registered the `"indra"` DAP debugger in `editors/vscode/package.json` and `editors/vscode/extension.js`.
