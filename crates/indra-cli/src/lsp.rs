@@ -31,7 +31,7 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                 }
                 let id_str = id.unwrap_or_else(|| "null".to_string());
                 let resp = format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}}}}}}}}"
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}}}}}}}}"
                 );
                 write_message(writer, &resp)?;
             }
@@ -74,9 +74,34 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                 ) {
                     (Some(uri), Some(line), Some(ch)) => docs
                         .get(&uri)
-                        .and_then(|src| find_definition(&uri, src, line, ch))
+                        .and_then(|src| {
+                            find_definition_across_workspace(
+                                &docs,
+                                workspace_root.as_deref(),
+                                &uri,
+                                src,
+                                line,
+                                ch,
+                            )
+                        })
                         .unwrap_or_else(|| "null".to_string()),
                     _ => "null".to_string(),
+                };
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/references") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = match (
+                    extract_json_str(&body, "uri"),
+                    extract_json_usize(&body, "line"),
+                    extract_json_usize(&body, "character"),
+                ) {
+                    (Some(uri), Some(line), Some(ch)) => docs
+                        .get(&uri)
+                        .map(|src| find_references(&docs, workspace_root.as_deref(), src, line, ch))
+                        .unwrap_or_else(|| "[]".to_string()),
+                    _ => "[]".to_string(),
                 };
                 let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
                 write_message(writer, &resp)?;
@@ -153,24 +178,7 @@ fn format_document_edits(src: &str) -> Option<String> {
     ))
 }
 
-fn find_definition(uri: &str, src: &str, line0: usize, char0: usize) -> Option<String> {
-    let target_line = src.lines().nth(line0)?;
-    let chars: Vec<char> = target_line.chars().collect();
-    if char0 >= chars.len() {
-        return None;
-    }
-    let mut start = char0;
-    while start > 0 && is_ident_char(chars[start - 1]) {
-        start -= 1;
-    }
-    let mut end = char0;
-    while end < chars.len() && is_ident_char(chars[end]) {
-        end += 1;
-    }
-    if start == end {
-        return None;
-    }
-    let ident: String = chars[start..end].iter().collect();
+fn find_definition_in_src(uri: &str, src: &str, ident: &str) -> Option<String> {
     let prog = ind_syntax::parse(src).ok()?;
     for item in &prog.items {
         let span = match item {
@@ -178,20 +186,149 @@ fn find_definition(uri: &str, src: &str, line0: usize, char0: usize) -> Option<S
             Item::Struct(s) if s.name == ident => Some(s.span),
             Item::Enum(e) if e.name == ident => Some(e.span),
             Item::Trait(t) if t.name == ident => Some(t.span),
+            Item::Impl(imp) => imp
+                .methods
+                .iter()
+                .find(|m| m.name == ident)
+                .map(|m| m.name_span),
             _ => None,
         };
         if let Some(sp) = span {
-            let sl = sp.start.line.saturating_sub(1);
-            let sc = sp.start.col.saturating_sub(1);
-            let el = sp.end.line.saturating_sub(1);
-            let ec = sp.end.col.saturating_sub(1);
             return Some(format!(
-                "{{\"uri\":\"{}\",\"range\":{{\"start\":{{\"line\":{sl},\"character\":{sc}}},\"end\":{{\"line\":{el},\"character\":{ec}}}}}}}",
-                escape_json(uri)
+                "{{\"uri\":\"{}\",\"range\":{}}}",
+                escape_json(uri),
+                format_lsp_range(sp)
             ));
         }
     }
     None
+}
+
+fn resolve_import_uris(current_uri: &str, src: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(cur_path) = uri_to_path(current_uri) else {
+        return out;
+    };
+    let Some(cur_dir) = cur_path.parent() else {
+        return out;
+    };
+    let Ok(prog) = ind_syntax::parse(src) else {
+        return out;
+    };
+    let manifest_info = ind_syntax::manifest::Manifest::find_for_file(&cur_path);
+    for item in &prog.items {
+        if let Item::Import(imp) = item {
+            let rel_name = if imp.path.ends_with(".ind") {
+                imp.path.clone()
+            } else {
+                format!("{}.ind", imp.path)
+            };
+            let rel_path = cur_dir.join(&rel_name);
+            let target = if rel_path.is_file() {
+                Some(rel_path)
+            } else if let Some((m_dir, m)) = &manifest_info {
+                m.resolve_import(m_dir, &imp.path).ok().flatten()
+            } else {
+                None
+            };
+            if let Some(path) = target {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    out.push((format!("file://{}", path.display()), text));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_definition_across_workspace(
+    docs: &HashMap<String, String>,
+    workspace_root: Option<&std::path::Path>,
+    uri: &str,
+    src: &str,
+    line0: usize,
+    char0: usize,
+) -> Option<String> {
+    let ident = word_at(src, line0, char0)?;
+    if let Some(loc) = find_definition_in_src(uri, src, &ident) {
+        return Some(loc);
+    }
+    for (imp_uri, imp_src) in resolve_import_uris(uri, src) {
+        if let Some(loc) = find_definition_in_src(&imp_uri, &imp_src, &ident) {
+            return Some(loc);
+        }
+    }
+    for (other_uri, other_src) in docs {
+        if other_uri != uri {
+            if let Some(loc) = find_definition_in_src(other_uri, other_src, &ident) {
+                return Some(loc);
+            }
+        }
+    }
+    if let Some(root) = workspace_root {
+        let mut files = Vec::new();
+        collect_ind_files(root, &mut files);
+        for file in files {
+            let f_uri = format!("file://{}", file.display());
+            if f_uri == uri || docs.contains_key(&f_uri) {
+                continue;
+            }
+            if let Ok(f_src) = std::fs::read_to_string(&file) {
+                if let Some(loc) = find_definition_in_src(&f_uri, &f_src, &ident) {
+                    return Some(loc);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_ident_references(uri: &str, src: &str, ident: &str, out: &mut Vec<String>) {
+    if let Ok(tokens) = ind_syntax::lexer::lex(src) {
+        for tok in tokens {
+            if let ind_syntax::lexer::TokenKind::Ident(name) = tok.kind {
+                if name == ident {
+                    out.push(format!(
+                        "{{\"uri\":\"{}\",\"range\":{}}}",
+                        escape_json(uri),
+                        format_lsp_range(tok.span)
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn find_references(
+    docs: &HashMap<String, String>,
+    workspace_root: Option<&std::path::Path>,
+    src: &str,
+    line0: usize,
+    char0: usize,
+) -> String {
+    let Some(ident) = word_at(src, line0, char0) else {
+        return "[]".to_string();
+    };
+    let mut locs = Vec::new();
+    let mut seen_uris = std::collections::HashSet::new();
+    for (uri, doc_src) in docs {
+        seen_uris.insert(uri.clone());
+        collect_ident_references(uri, doc_src, &ident, &mut locs);
+    }
+    if let Some(root) = workspace_root {
+        let mut files = Vec::new();
+        collect_ind_files(root, &mut files);
+        for file in files {
+            let f_uri = format!("file://{}", file.display());
+            if seen_uris.contains(&f_uri) {
+                continue;
+            }
+            if let Ok(f_src) = std::fs::read_to_string(&file) {
+                collect_ident_references(&f_uri, &f_src, &ident, &mut locs);
+            }
+        }
+    }
+    format!("[{}]", locs.join(","))
 }
 
 fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
@@ -880,5 +1017,32 @@ mod tests {
         assert!(text.contains("Add one."));
         assert!(text.contains("\"label\":\"trim\""));
         assert!(text.contains("\"label\":\"inc\""));
+    }
+
+    #[test]
+    fn lsp_cross_file_definition_and_references() {
+        let open_lib = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///ws/lib.ind","text":"fn shared_fn(x: Int): Int { x + 1 }"}}}"#;
+        let open_main = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///ws/main.ind","text":"fn main() {\n    print(shared_fn(41))\n}"}}}"#;
+        let def_req = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ws/main.ind"},"position":{"line":1,"character":12}}}"#;
+        let refs_req = r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/references","params":{"textDocument":{"uri":"file:///ws/main.ind"},"position":{"line":1,"character":12}}}"#;
+        let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+        let input = format!(
+            "{}{}{}{}{}",
+            frame(open_lib),
+            frame(open_main),
+            frame(def_req),
+            frame(refs_req),
+            frame(exit)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains(
+            "\"uri\":\"file:///ws/lib.ind\",\"range\":{\"start\":{\"line\":0,\"character\":3}"
+        ));
+        assert!(text.contains(
+            "\"uri\":\"file:///ws/main.ind\",\"range\":{\"start\":{\"line\":1,\"character\":10}"
+        ));
     }
 }
