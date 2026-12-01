@@ -31,7 +31,7 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                 }
                 let id_str = id.unwrap_or_else(|| "null".to_string());
                 let resp = format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"codeActionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]}},\"full\":true}},\"inlayHintProvider\":true,\"foldingRangeProvider\":true,\"documentHighlightProvider\":true,\"callHierarchyProvider\":true,\"selectionRangeProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}},\"typeDefinitionProvider\":true,\"implementationProvider\":true}}}}}}"
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"codeActionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]}},\"full\":true}},\"inlayHintProvider\":true,\"foldingRangeProvider\":true,\"documentHighlightProvider\":true,\"callHierarchyProvider\":true,\"selectionRangeProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}},\"typeDefinitionProvider\":true,\"implementationProvider\":true,\"documentLinkProvider\":{{\"resolveProvider\":false}}}}}}}}"
                 );
                 write_message(writer, &resp)?;
             }
@@ -363,6 +363,101 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                         .unwrap_or_else(|| "[]".to_string()),
                     _ => "[]".to_string(),
                 };
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/didSave") => {
+                if let Some(uri) = extract_json_str(&body, "uri") {
+                    let text = extract_json_str(&body, "text").or_else(|| {
+                        uri_to_path(&uri).and_then(|p| std::fs::read_to_string(p).ok())
+                    });
+                    if let Some(src) = text {
+                        docs.insert(uri.clone(), src.clone());
+                        let diags = collect_lsp_diagnostics(&src);
+                        let notif = format!(
+                            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[{}]}}}}",
+                            escape_json(&uri),
+                            diags.join(",")
+                        );
+                        write_message(writer, &notif)?;
+                    }
+                }
+            }
+            Some("textDocument/didClose") => {
+                if let Some(uri) = extract_json_str(&body, "uri") {
+                    docs.remove(&uri);
+                    let notif = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[]}}}}",
+                        escape_json(&uri)
+                    );
+                    write_message(writer, &notif)?;
+                }
+            }
+            Some("workspace/didChangeWatchedFiles") => {
+                for (uri, src) in &docs {
+                    let diags = collect_lsp_diagnostics(src);
+                    let notif = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[{}]}}}}",
+                        escape_json(uri),
+                        diags.join(",")
+                    );
+                    write_message(writer, &notif)?;
+                }
+            }
+            Some("textDocument/documentLink") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = extract_json_str(&body, "uri")
+                    .and_then(|uri| docs.get(&uri).map(|src| document_links_for_doc(&uri, src)))
+                    .unwrap_or_else(|| "[]".to_string());
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/didSave") => {
+                if let Some(uri) = extract_json_str(&body, "uri") {
+                    let text = extract_json_str(&body, "text").or_else(|| {
+                        uri_to_path(&uri).and_then(|p| std::fs::read_to_string(p).ok())
+                    });
+                    if let Some(src) = text {
+                        docs.insert(uri.clone(), src.clone());
+                        let diags = collect_lsp_diagnostics(&src);
+                        let notif = format!(
+                            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[{}]}}}}",
+                            escape_json(&uri),
+                            diags.join(",")
+                        );
+                        write_message(writer, &notif)?;
+                    }
+                }
+            }
+            Some("textDocument/didClose") => {
+                if let Some(uri) = extract_json_str(&body, "uri") {
+                    docs.remove(&uri);
+                    let notif = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[]}}}}",
+                        escape_json(&uri)
+                    );
+                    write_message(writer, &notif)?;
+                }
+            }
+            Some("workspace/didChangeWatchedFiles") => {
+                for (uri, src) in &docs {
+                    let diags = collect_lsp_diagnostics(src);
+                    let notif = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[{}]}}}}",
+                        escape_json(uri),
+                        diags.join(",")
+                    );
+                    write_message(writer, &notif)?;
+                }
+            }
+            Some("textDocument/documentLink") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = extract_json_str(&body, "uri")
+                    .and_then(|uri| {
+                        docs.get(&uri)
+                            .map(|src| document_links_for_doc(&uri, src))
+                    })
+                    .unwrap_or_else(|| "[]".to_string());
                 let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
                 write_message(writer, &resp)?;
             }
@@ -1797,6 +1892,47 @@ fn implementations_at(
     format!("[{}]", locs.join(","))
 }
 
+fn document_links_for_doc(uri: &str, src: &str) -> String {
+    let Some(cur_path) = uri_to_path(uri) else {
+        return "[]".to_string();
+    };
+    let Some(cur_dir) = cur_path.parent() else {
+        return "[]".to_string();
+    };
+    let Ok(prog) = ind_syntax::parse(src) else {
+        return "[]".to_string();
+    };
+    let manifest_info = ind_syntax::manifest::Manifest::find_for_file(&cur_path);
+    let mut links = Vec::new();
+    for item in &prog.items {
+        if let Item::Import(imp) = item {
+            let rel_name = if imp.path.ends_with(".ind") {
+                imp.path.clone()
+            } else {
+                format!("{}.ind", imp.path)
+            };
+            let rel_path = cur_dir.join(&rel_name);
+            let target = if rel_path.is_file() {
+                Some(rel_path)
+            } else if let Some((m_dir, m)) = &manifest_info {
+                m.resolve_import(m_dir, &imp.path).ok().flatten()
+            } else {
+                None
+            };
+            if let Some(path) = target {
+                let target_uri = format!("file://{}", path.display());
+                links.push(format!(
+                    "{{\"range\":{},\"target\":\"{}\",\"tooltip\":\"Open {}\"}}",
+                    format_lsp_range(imp.span),
+                    escape_json(&target_uri),
+                    escape_json(&imp.path)
+                ));
+            }
+        }
+    }
+    format!("[{}]", links.join(","))
+}
+
 fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
     uri.strip_prefix("file://").map(std::path::PathBuf::from)
 }
@@ -2668,5 +2804,52 @@ mod tests {
         assert!(text.contains(
             "\"uri\":\"file:///td.ind\",\"range\":{\"start\":{\"line\":2,\"character\":0}"
         ));
+    }
+
+    #[test]
+    fn lsp_document_links_and_file_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("indra_lsp_link_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let helper = dir.join("helper.ind");
+        let main_file = dir.join("main.ind");
+        std::fs::write(&helper, "fn ok(): Int { 1 }\n").expect("write helper");
+        let main_src = "import \"helper\"\nfn main() { print(ok()) }\n";
+        std::fs::write(&main_file, main_src).expect("write main");
+
+        let uri = format!("file://{}", main_file.display());
+        let open = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\",\"text\":\"import \\\"helper\\\"\\nfn main() {{ print(ok()) }}\"}}}}}}",
+            uri
+        );
+        let link_req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentLink\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\"}}}}}}",
+            uri
+        );
+        let save_notif = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\"}}}}}}",
+            uri
+        );
+        let close_notif = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\"}}}}}}",
+            uri
+        );
+        let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+        let input = format!(
+            "{}{}{}{}{}",
+            frame(&open),
+            frame(&link_req),
+            frame(&save_notif),
+            frame(&close_notif),
+            frame(exit)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains(&format!("file://{}", helper.display())));
+        assert!(text.contains("\"diagnostics\":[]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
