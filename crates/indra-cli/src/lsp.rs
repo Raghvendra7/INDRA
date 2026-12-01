@@ -31,7 +31,7 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                 }
                 let id_str = id.unwrap_or_else(|| "null".to_string());
                 let resp = format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"codeActionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]}},\"full\":true}},\"inlayHintProvider\":true,\"foldingRangeProvider\":true}}}}}}"
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"codeActionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]}},\"full\":true}},\"inlayHintProvider\":true,\"foldingRangeProvider\":true,\"documentHighlightProvider\":true,\"callHierarchyProvider\":true}}}}}}"
                 );
                 write_message(writer, &resp)?;
             }
@@ -245,6 +245,63 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                 let id_str = id.unwrap_or_else(|| "null".to_string());
                 let result = extract_json_str(&body, "uri")
                     .and_then(|uri| docs.get(&uri).map(|src| folding_ranges_for_doc(src)))
+                    .unwrap_or_else(|| "[]".to_string());
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/documentHighlight") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = match (
+                    extract_json_str(&body, "uri"),
+                    extract_json_usize(&body, "line"),
+                    extract_json_usize(&body, "character"),
+                ) {
+                    (Some(uri), Some(line), Some(ch)) => docs
+                        .get(&uri)
+                        .map(|src| document_highlights_at(src, line, ch))
+                        .unwrap_or_else(|| "[]".to_string()),
+                    _ => "[]".to_string(),
+                };
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/prepareCallHierarchy") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = match (
+                    extract_json_str(&body, "uri"),
+                    extract_json_usize(&body, "line"),
+                    extract_json_usize(&body, "character"),
+                ) {
+                    (Some(uri), Some(line), Some(ch)) => docs
+                        .get(&uri)
+                        .and_then(|src| {
+                            prepare_call_hierarchy(
+                                &docs,
+                                workspace_root.as_deref(),
+                                &uri,
+                                src,
+                                line,
+                                ch,
+                            )
+                        })
+                        .unwrap_or_else(|| "[]".to_string()),
+                    _ => "[]".to_string(),
+                };
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("callHierarchy/incomingCalls") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = extract_json_str(&body, "name")
+                    .map(|name| incoming_calls(&docs, workspace_root.as_deref(), &name))
+                    .unwrap_or_else(|| "[]".to_string());
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("callHierarchy/outgoingCalls") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = extract_json_str(&body, "name")
+                    .map(|name| outgoing_calls(&docs, workspace_root.as_deref(), &name))
                     .unwrap_or_else(|| "[]".to_string());
                 let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
                 write_message(writer, &resp)?;
@@ -1136,6 +1193,262 @@ fn folding_ranges_for_doc(src: &str) -> String {
     format!("[{}]", ranges.join(","))
 }
 
+fn document_highlights_at(src: &str, line0: usize, char0: usize) -> String {
+    let Some(ident) = word_at(src, line0, char0) else {
+        return "[]".to_string();
+    };
+    let mut highlights = Vec::new();
+    if let Ok(tokens) = ind_syntax::lexer::lex(src) {
+        for tok in tokens {
+            if let ind_syntax::lexer::TokenKind::Ident(name) = tok.kind {
+                if name == ident {
+                    highlights.push(format!(
+                        "{{\"range\":{},\"kind\":1}}",
+                        format_lsp_range(tok.span)
+                    ));
+                }
+            }
+        }
+    }
+    format!("[{}]", highlights.join(","))
+}
+
+fn all_workspace_sources(
+    docs: &HashMap<String, String>,
+    workspace_root: Option<&std::path::Path>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (uri, src) in docs {
+        seen.insert(uri.clone());
+        out.push((uri.clone(), src.clone()));
+    }
+    if let Some(root) = workspace_root {
+        let mut files = Vec::new();
+        collect_ind_files(root, &mut files);
+        for file in files {
+            let uri = format!("file://{}", file.display());
+            if seen.contains(&uri) {
+                continue;
+            }
+            if let Ok(src) = std::fs::read_to_string(&file) {
+                out.push((uri, src));
+            }
+        }
+    }
+    out
+}
+
+fn format_call_hierarchy_item(uri: &str, f: &ind_syntax::ast::FnDef) -> String {
+    format!(
+        "{{\"name\":\"{}\",\"kind\":12,\"uri\":\"{}\",\"range\":{},\"selectionRange\":{}}}",
+        escape_json(&f.name),
+        escape_json(uri),
+        format_lsp_range(f.span),
+        format_lsp_range(f.name_span)
+    )
+}
+
+fn prepare_call_hierarchy(
+    docs: &HashMap<String, String>,
+    workspace_root: Option<&std::path::Path>,
+    _uri: &str,
+    src: &str,
+    line0: usize,
+    char0: usize,
+) -> Option<String> {
+    let ident = word_at(src, line0, char0)?;
+    for (u, s) in all_workspace_sources(docs, workspace_root) {
+        if let Ok(prog) = ind_syntax::parse(&s) {
+            for item in &prog.items {
+                let found = match item {
+                    Item::Fn(f) if f.name == ident => Some(f),
+                    Item::Impl(imp) => imp.methods.iter().find(|m| m.name == ident),
+                    _ => None,
+                };
+                if let Some(f) = found {
+                    return Some(format!("[{}]", format_call_hierarchy_item(&u, f)));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_calls_in_block(block: &ind_syntax::ast::Block, out: &mut Vec<(String, Span)>) {
+    for stmt in &block.stmts {
+        collect_calls_in_stmt(stmt, out);
+    }
+    if let Some(tail) = &block.tail {
+        collect_calls_in_expr(tail, out);
+    }
+}
+
+fn collect_calls_in_stmt(stmt: &ind_syntax::ast::Stmt, out: &mut Vec<(String, Span)>) {
+    use ind_syntax::ast::Stmt;
+    match stmt {
+        Stmt::Let { value, .. }
+        | Stmt::LetStruct { value, .. }
+        | Stmt::Assign { value, .. }
+        | Stmt::Expr(value)
+        | Stmt::Defer(value) => collect_calls_in_expr(value, out),
+        Stmt::Return {
+            value: Some(value), ..
+        } => collect_calls_in_expr(value, out),
+        Stmt::While { cond, body, .. } => {
+            collect_calls_in_expr(cond, out);
+            collect_calls_in_block(body, out);
+        }
+        Stmt::For { body, .. } | Stmt::Loop { body, .. } => collect_calls_in_block(body, out),
+        _ => {}
+    }
+}
+
+fn collect_calls_in_expr(expr: &ind_syntax::ast::Expr, out: &mut Vec<(String, Span)>) {
+    use ind_syntax::ast::Expr;
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if let Expr::Ident(name, sp) = callee.as_ref() {
+                out.push((name.clone(), *sp));
+            } else {
+                collect_calls_in_expr(callee, out);
+            }
+            for arg in args {
+                collect_calls_in_expr(arg, out);
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_calls_in_expr(left, out);
+            collect_calls_in_expr(right, out);
+        }
+        Expr::Unary { expr: inner, .. }
+        | Expr::Try { expr: inner, .. }
+        | Expr::Field { base: inner, .. } => collect_calls_in_expr(inner, out),
+        Expr::Index { base, index, .. } => {
+            collect_calls_in_expr(base, out);
+            collect_calls_in_expr(index, out);
+        }
+        Expr::Block(b) => collect_calls_in_block(b, out),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_calls_in_expr(cond, out);
+            collect_calls_in_block(then_branch, out);
+            if let Some(eb) = else_branch {
+                collect_calls_in_expr(eb, out);
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_calls_in_expr(scrutinee, out);
+            for arm in arms {
+                collect_calls_in_expr(&arm.body, out);
+            }
+        }
+        Expr::List(items, _) => {
+            for it in items {
+                collect_calls_in_expr(it, out);
+            }
+        }
+        Expr::Lambda { body, .. } => collect_calls_in_expr(body, out),
+        _ => {}
+    }
+}
+
+fn incoming_calls(
+    docs: &HashMap<String, String>,
+    workspace_root: Option<&std::path::Path>,
+    target: &str,
+) -> String {
+    let mut entries = Vec::new();
+    for (uri, src) in all_workspace_sources(docs, workspace_root) {
+        if let Ok(prog) = ind_syntax::parse(&src) {
+            for item in &prog.items {
+                let fns: Vec<&ind_syntax::ast::FnDef> = match item {
+                    Item::Fn(f) => vec![f],
+                    Item::Impl(imp) => imp.methods.iter().collect(),
+                    _ => Vec::new(),
+                };
+                for f in fns {
+                    let mut calls = Vec::new();
+                    collect_calls_in_block(&f.body, &mut calls);
+                    let matching: Vec<String> = calls
+                        .into_iter()
+                        .filter(|(n, _)| n == target)
+                        .map(|(_, sp)| format_lsp_range(sp))
+                        .collect();
+                    if !matching.is_empty() {
+                        entries.push(format!(
+                            "{{\"from\":{},\"fromRanges\":[{}]}}",
+                            format_call_hierarchy_item(&uri, f),
+                            matching.join(",")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    format!("[{}]", entries.join(","))
+}
+
+fn outgoing_calls(
+    docs: &HashMap<String, String>,
+    workspace_root: Option<&std::path::Path>,
+    caller: &str,
+) -> String {
+    let sources = all_workspace_sources(docs, workspace_root);
+    let mut fn_defs: HashMap<String, (String, ind_syntax::ast::FnDef)> = HashMap::new();
+    for (uri, src) in &sources {
+        if let Ok(prog) = ind_syntax::parse(src) {
+            for item in prog.items {
+                match item {
+                    Item::Fn(f) => {
+                        fn_defs.insert(f.name.clone(), (uri.clone(), f));
+                    }
+                    Item::Impl(imp) => {
+                        for m in imp.methods {
+                            fn_defs.insert(m.name.clone(), (uri.clone(), m));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let Some((_, caller_fn)) = fn_defs.get(caller) else {
+        return "[]".to_string();
+    };
+    let mut calls = Vec::new();
+    collect_calls_in_block(&caller_fn.body, &mut calls);
+    let mut grouped: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (callee, sp) in calls {
+        if fn_defs.contains_key(&callee) {
+            grouped
+                .entry(callee)
+                .or_default()
+                .push(format_lsp_range(sp));
+        }
+    }
+    let entries: Vec<String> = grouped
+        .into_iter()
+        .filter_map(|(callee, ranges)| {
+            fn_defs.get(&callee).map(|(uri, f)| {
+                format!(
+                    "{{\"to\":{},\"fromRanges\":[{}]}}",
+                    format_call_hierarchy_item(uri, f),
+                    ranges.join(",")
+                )
+            })
+        })
+        .collect();
+    format!("[{}]", entries.join(","))
+}
+
 fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
     uri.strip_prefix("file://").map(std::path::PathBuf::from)
 }
@@ -1933,5 +2246,31 @@ mod tests {
         assert!(text.contains("\"label\":\"a: \""));
         assert!(text.contains("\"kind\":\"region\""));
         assert!(text.contains("\"kind\":\"comment\""));
+    }
+
+    #[test]
+    fn lsp_document_highlight_and_call_hierarchy() {
+        let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///ch.ind","text":"fn leaf(): Int { 1 }\nfn mid(): Int { leaf() + leaf() }\nfn main() { print(mid()) }"}}}"#;
+        let hl_req = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/documentHighlight","params":{"textDocument":{"uri":"file:///ch.ind"},"position":{"line":1,"character":16}}}"#;
+        let prep_ch = r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/prepareCallHierarchy","params":{"textDocument":{"uri":"file:///ch.ind"},"position":{"line":1,"character":4}}}"#;
+        let in_ch = r#"{"jsonrpc":"2.0","id":4,"method":"callHierarchy/incomingCalls","params":{"item":{"name":"mid","kind":12,"uri":"file:///ch.ind","range":{"start":{"line":1,"character":0},"end":{"line":1,"character":33}},"selectionRange":{"start":{"line":1,"character":3},"end":{"line":1,"character":6}}}}}"#;
+        let out_ch = r#"{"jsonrpc":"2.0","id":5,"method":"callHierarchy/outgoingCalls","params":{"item":{"name":"mid","kind":12,"uri":"file:///ch.ind","range":{"start":{"line":1,"character":0},"end":{"line":1,"character":33}},"selectionRange":{"start":{"line":1,"character":3},"end":{"line":1,"character":6}}}}}"#;
+        let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+        let input = format!(
+            "{}{}{}{}{}{}",
+            frame(open),
+            frame(hl_req),
+            frame(prep_ch),
+            frame(in_ch),
+            frame(out_ch),
+            frame(exit)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"kind\":1"));
+        assert!(text.contains("\"from\":{\"name\":\"main\""));
+        assert!(text.contains("\"to\":{\"name\":\"leaf\""));
     }
 }
