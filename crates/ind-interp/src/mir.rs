@@ -9,12 +9,20 @@ use ind_syntax::ast::UnaryOp;
 use crate::{eval_binary, RuntimeError, Value};
 
 #[derive(Debug, Clone)]
+pub struct DebugCallFrame {
+    pub fn_name: String,
+    pub line: usize,
+    pub locals: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct DebugFrame {
     pub fn_name: String,
     pub block: usize,
     pub stmt_idx: usize,
     pub line: usize,
     pub locals: Vec<(String, String)>,
+    pub stack: Vec<DebugCallFrame>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +56,7 @@ where
         functions,
         cli_args: args.to_vec(),
         debug: Some(&mut hook),
+        debug_stack: Vec::new(),
     };
     let _ = interp.call_fn(entry_fn, Vec::new())?;
     Ok(())
@@ -71,6 +80,7 @@ pub fn run_mir_fn(
         functions,
         cli_args: args.to_vec(),
         debug: None,
+        debug_stack: Vec::new(),
     };
     let _ = interp.call_fn(entry_fn, Vec::new())?;
     Ok(())
@@ -81,10 +91,27 @@ struct MirInterp<'a, 'd> {
     functions: HashMap<String, &'a MirFn>,
     cli_args: Vec<String>,
     debug: Option<&'d mut dyn FnMut(&DebugFrame) -> DebugControl>,
+    debug_stack: Vec<DebugCallFrame>,
 }
 
 impl<'a, 'd> MirInterp<'a, 'd> {
     fn call_fn(&mut self, func: &MirFn, args: Vec<Value>) -> Result<Value, RuntimeError> {
+        let pushed_debug = self.debug.is_some();
+        if pushed_debug {
+            self.debug_stack.push(DebugCallFrame {
+                fn_name: func.name.clone(),
+                line: 0,
+                locals: Vec::new(),
+            });
+        }
+        let res = self.call_fn_inner(func, args);
+        if pushed_debug {
+            self.debug_stack.pop();
+        }
+        res
+    }
+
+    fn call_fn_inner(&mut self, func: &MirFn, args: Vec<Value>) -> Result<Value, RuntimeError> {
         let mut locals = vec![Value::Unit; func.locals.len()];
         for ((id, _), val) in func.params.iter().zip(args) {
             locals[id.0] = val;
@@ -93,7 +120,7 @@ impl<'a, 'd> MirInterp<'a, 'd> {
         loop {
             let block = &func.blocks[bb];
             for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
-                if let Some(hook) = self.debug.as_deref_mut() {
+                if self.debug.is_some() {
                     let mut live = Vec::new();
                     for (idx, loc) in func.locals.iter().enumerate() {
                         if let Some(name) = &loc.name {
@@ -103,15 +130,29 @@ impl<'a, 'd> MirInterp<'a, 'd> {
                         }
                     }
                     let line = block.stmt_lines.get(stmt_idx).copied().unwrap_or(0);
+                    if let Some(top) = self.debug_stack.last_mut() {
+                        top.line = line;
+                        top.locals = live.clone();
+                    }
+                    let stack: Vec<DebugCallFrame> =
+                        self.debug_stack.iter().rev().cloned().collect();
+                    if let Some(top) = self.debug_stack.last_mut() {
+                        top.line = line;
+                        top.locals = live.clone();
+                    }
+                    let stack: Vec<DebugCallFrame> = self.debug_stack.iter().rev().cloned().collect();
                     let frame = DebugFrame {
                         fn_name: func.name.clone(),
                         block: bb,
                         stmt_idx,
                         line,
                         locals: live,
+                        stack,
                     };
-                    if hook(&frame) == DebugControl::Stop {
-                        return Err(RuntimeError::err("debug session aborted"));
+                    if let Some(hook) = self.debug.as_deref_mut() {
+                        if hook(&frame) == DebugControl::Stop {
+                            return Err(RuntimeError::err("debug session aborted"));
+                        }
                     }
                 }
                 match stmt {
@@ -1130,6 +1171,7 @@ impl<'a, 'd> MirInterp<'a, 'd> {
                         functions,
                         cli_args,
                         debug: None,
+                        debug_stack: Vec::new(),
                     };
                     interp.call_fn(target, captures)
                 });

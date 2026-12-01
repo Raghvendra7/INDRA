@@ -19,7 +19,9 @@ pub fn run_stdio() {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResumeMode {
     None,
-    Step,
+    StepIn,
+    StepOver,
+    StepOut,
     Continue,
     Stop,
 }
@@ -31,6 +33,8 @@ struct SyncState {
     error_output: Option<String>,
     resume: ResumeMode,
     step_once: bool,
+    step_target_depth: Option<usize>,
+    step_from_line: usize,
     live_frame: Option<DebugFrame>,
 }
 
@@ -43,6 +47,8 @@ impl Default for SyncState {
             error_output: None,
             resume: ResumeMode::None,
             step_once: false,
+            step_target_depth: None,
+            step_from_line: 0,
             live_frame: None,
         }
     }
@@ -202,41 +208,60 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("main.ind");
-                let (fn_name, live_line) = sess
+                let stack_frames: Vec<(String, usize)> = sess
                     .sync
                     .as_ref()
                     .and_then(|s| {
-                        s.0.lock()
-                            .unwrap()
-                            .live_frame
-                            .as_ref()
-                            .map(|f| (f.fn_name.clone(), f.line))
+                        s.0.lock().unwrap().live_frame.as_ref().map(|f| {
+                            if f.stack.is_empty() {
+                                vec![(f.fn_name.clone(), f.line)]
+                            } else {
+                                f.stack
+                                    .iter()
+                                    .map(|cf| (cf.fn_name.clone(), cf.line))
+                                    .collect()
+                            }
+                        })
                     })
-                    .unwrap_or_else(|| ("main".to_string(), 0));
-                let line = if live_line > 0 {
-                    live_line
-                } else {
-                    sess.current_line.max(1)
-                };
+                    .unwrap_or_else(|| vec![("main".to_string(), sess.current_line)]);
+                let total = stack_frames.len();
+                let frames_json: Vec<String> = stack_frames
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (fn_name, fline))| {
+                        let id = idx + 1;
+                        let line = if fline > 0 { fline } else { sess.current_line.max(1) };
+                        format!(
+                            "{{\"id\":{id},\"name\":\"{}\",\"source\":{{\"name\":\"{}\",\"path\":\"{}\"}},\"line\":{line},\"column\":1}}",
+                            escape_json(&fn_name),
+                            escape_json(file_name),
+                            escape_json(path)
+                        )
+                    })
+                    .collect();
                 let body_str = format!(
-                    "{{\"stackFrames\":[{{\"id\":1,\"name\":\"{}\",\"source\":{{\"name\":\"{}\",\"path\":\"{}\"}},\"line\":{line},\"column\":1}}],\"totalFrames\":1}}",
-                    escape_json(&fn_name),
-                    escape_json(file_name),
-                    escape_json(path)
+                    "{{\"stackFrames\":[{}],\"totalFrames\":{total}}}",
+                    frames_json.join(",")
                 );
                 sess.send_response(writer, req_seq, "stackTrace", true, &body_str)?;
             }
             "scopes" => {
+                let frame_id = extract_json_usize(&body, "frameId").unwrap_or(1).max(1);
                 sess.send_response(
                     writer,
                     req_seq,
                     "scopes",
                     true,
-                    "{\"scopes\":[{\"name\":\"Locals\",\"variablesReference\":1,\"expensive\":false}]}",
+                    &format!(
+                        "{{\"scopes\":[{{\"name\":\"Locals\",\"variablesReference\":{frame_id},\"expensive\":false}}]}}"
+                    ),
                 )?;
             }
             "variables" => {
-                let vars = collect_live_variables(&sess);
+                let frame_id = extract_json_usize(&body, "variablesReference")
+                    .unwrap_or(1)
+                    .max(1);
+                let vars = collect_live_variables(&sess, frame_id);
                 sess.send_response(
                     writer,
                     req_seq,
@@ -247,7 +272,8 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
             }
             "evaluate" => {
                 let expr = extract_json_str(&body, "expression").unwrap_or_default();
-                let result = evaluate_live_expr(&sess, &expr);
+                let frame_id = extract_json_usize(&body, "frameId").unwrap_or(1).max(1);
+                let result = evaluate_live_expr(&sess, frame_id, &expr);
                 sess.send_response(
                     writer,
                     req_seq,
@@ -259,10 +285,21 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                     ),
                 )?;
             }
-            "next" | "stepIn" | "stepOut" => {
+            "next" => {
                 sess.current_line += 1;
                 sess.send_response(writer, req_seq, &cmd, true, "{}")?;
-                resume_worker(&sess, ResumeMode::Step);
+                resume_worker(&sess, ResumeMode::StepOver);
+                wait_for_pause_or_exit(&mut sess, writer, "step")?;
+            }
+            "stepIn" => {
+                sess.current_line += 1;
+                sess.send_response(writer, req_seq, &cmd, true, "{}")?;
+                resume_worker(&sess, ResumeMode::StepIn);
+                wait_for_pause_or_exit(&mut sess, writer, "step")?;
+            }
+            "stepOut" => {
+                sess.send_response(writer, req_seq, &cmd, true, "{}")?;
+                resume_worker(&sess, ResumeMode::StepOut);
                 wait_for_pause_or_exit(&mut sess, writer, "step")?;
             }
             "continue" => {
@@ -366,13 +403,26 @@ fn start_debug_worker(sess: &mut DebugSession) {
         let mut last_bp_line: Option<usize> = None;
         let res = ind_interp::run_mir_debug(&mir, &args, |frame| {
             let mut st = lock.lock().unwrap();
+            let depth = frame.stack.len().max(1);
             let hit_bp = frame.line > 0
                 && bp_lines.contains(&frame.line)
                 && last_bp_line != Some(frame.line);
             if frame.line > 0 && last_bp_line.is_some_and(|l| l != frame.line) {
                 last_bp_line = None;
             }
-            if st.step_once || hit_bp {
+            let hit_step = if st.step_once {
+                match st.step_target_depth {
+                    None => true,
+                    Some(target) => {
+                        frame.line > 0
+                            && (depth < target
+                                || (depth == target && frame.line != st.step_from_line))
+                    }
+                }
+            } else {
+                false
+            };
+            if hit_step || hit_bp {
                 if hit_bp {
                     last_bp_line = Some(frame.line);
                 }
@@ -384,13 +434,26 @@ fn start_debug_worker(sess: &mut DebugSession) {
                     st = cv.wait(st).unwrap();
                 }
                 st.paused = false;
+                st.step_from_line = frame.line;
                 match st.resume {
-                    ResumeMode::Step => {
+                    ResumeMode::StepIn => {
                         st.step_once = true;
+                        st.step_target_depth = None;
+                        DebugControl::Continue
+                    }
+                    ResumeMode::StepOver => {
+                        st.step_once = true;
+                        st.step_target_depth = Some(depth);
+                        DebugControl::Continue
+                    }
+                    ResumeMode::StepOut => {
+                        st.step_once = true;
+                        st.step_target_depth = Some(depth.saturating_sub(1));
                         DebugControl::Continue
                     }
                     ResumeMode::Continue => {
                         st.step_once = false;
+                        st.step_target_depth = None;
                         DebugControl::Continue
                     }
                     ResumeMode::Stop | ResumeMode::None => DebugControl::Stop,
@@ -479,12 +542,16 @@ fn find_main_line(src: &str) -> usize {
     1
 }
 
-fn collect_live_variables(sess: &DebugSession) -> String {
+fn collect_live_variables(sess: &DebugSession, frame_id: usize) -> String {
     if let Some(sync) = &sess.sync {
         let st = sync.0.lock().unwrap();
         if let Some(frame) = &st.live_frame {
-            return frame
-                .locals
+            let locals = frame
+                .stack
+                .get(frame_id.saturating_sub(1))
+                .map(|cf| &cf.locals)
+                .unwrap_or(&frame.locals);
+            return locals
                 .iter()
                 .map(|(name, val)| {
                     format!(
@@ -500,12 +567,17 @@ fn collect_live_variables(sess: &DebugSession) -> String {
     String::new()
 }
 
-fn evaluate_live_expr(sess: &DebugSession, expr: &str) -> String {
+fn evaluate_live_expr(sess: &DebugSession, frame_id: usize, expr: &str) -> String {
     let trimmed = expr.trim();
     if let Some(sync) = &sess.sync {
         let st = sync.0.lock().unwrap();
         if let Some(frame) = &st.live_frame {
-            if let Some((_, val)) = frame.locals.iter().find(|(n, _)| n == trimmed) {
+            let locals = frame
+                .stack
+                .get(frame_id.saturating_sub(1))
+                .map(|cf| &cf.locals)
+                .unwrap_or(&frame.locals);
+            if let Some((_, val)) = locals.iter().find(|(n, _)| n == trimmed) {
                 return val.clone();
             }
         }
@@ -755,6 +827,65 @@ mod tests {
         assert!(text.contains("\"reason\":\"breakpoint\""));
         assert!(text.contains("\"line\":3"));
         assert!(text.contains("\"result\":\"42\""));
+        assert!(text.contains("\"event\":\"exited\",\"body\":{\"exitCode\":0}"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dap_multiframe_stack_and_step_out() {
+        let dir = std::env::temp_dir().join(format!("indra_dap_mf_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let prog = dir.join("mf.ind");
+        std::fs::write(
+            &prog,
+            "fn helper(x: Int): Int {\n    let doubled = x * 2\n    doubled\n}\nfn main() {\n    let res = helper(21)\n    let done = res + 1\n}\n",
+        )
+        .expect("write prog");
+        let prog_str = prog.to_string_lossy();
+
+        let init = r#"{"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"indra"}}"#;
+        let launch = format!(
+            "{{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{{\"program\":\"{}\",\"stopOnEntry\":false}}}}",
+            prog_str
+        );
+        let bps = format!(
+            "{{\"seq\":3,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{{\"source\":{{\"path\":\"{}\"}},\"lines\":[2]}}}}",
+            prog_str
+        );
+        let cfg = r#"{"seq":4,"type":"request","command":"configurationDone"}"#;
+        let stack1 =
+            r#"{"seq":5,"type":"request","command":"stackTrace","arguments":{"threadId":1}}"#;
+        let vars1 = r#"{"seq":6,"type":"request","command":"variables","arguments":{"variablesReference":1}}"#;
+        let step_out =
+            r#"{"seq":7,"type":"request","command":"stepOut","arguments":{"threadId":1}}"#;
+        let stack2 =
+            r#"{"seq":8,"type":"request","command":"stackTrace","arguments":{"threadId":1}}"#;
+        let cont = r#"{"seq":9,"type":"request","command":"continue","arguments":{"threadId":1}}"#;
+        let disc = r#"{"seq":10,"type":"request","command":"disconnect"}"#;
+
+        let input = format!(
+            "{}{}{}{}{}{}{}{}{}{}",
+            frame(init),
+            frame(&launch),
+            frame(&bps),
+            frame(cfg),
+            frame(stack1),
+            frame(vars1),
+            frame(step_out),
+            frame(stack2),
+            frame(cont),
+            frame(disc)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("dap serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"totalFrames\":2"));
+        assert!(text.contains("\"name\":\"helper\""));
+        assert!(text.contains("\"name\":\"x\",\"value\":\"21\""));
+        assert!(text.contains("\"totalFrames\":1"));
         assert!(text.contains("\"event\":\"exited\",\"body\":{\"exitCode\":0}"));
 
         let _ = std::fs::remove_dir_all(&dir);

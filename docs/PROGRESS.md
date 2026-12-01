@@ -9,13 +9,14 @@ All Core 0 (Levels 0-7) + M3 + M4 + M5 stdlib/DX milestones complete and merged 
 - Language features: `|>` pipe operator, `defer`, multi-file & package `import` (`indra.toml` + `indra.lock` + semver `^`/`~`/`>=`/`=` + registry index), `Float` ops, generic `struct`/`enum`/`fn`, `impl` methods, named/default args, multi-line `"""..."""` strings, `trait` + `impl Trait for Type`, struct destructuring `let`, `match` guards (`if cond =>`), first-class closures with captures (`fn(T): R`, `|x: T| expr`, `|| expr`), and concurrency (`spawn`, `Task<T>`, `Channel<T>`).
 
 ## Current level / pass count
-- Level: 7 + M3–M30 (MIR source-line spans + exact line breakpoints in `ind-interp` & `indra dap`)
+- Level: 7 + M3–M31 (Multi-frame DAP call stack & source-line `next`/`stepIn`/`stepOut` stepping)
 - Conformance: 21/21 (run + diagnostics), 17/17 (native C11 build), 28/28 proposed tests (`18`–`45` in both run and build modes)
 
 ## Next step
-M31+ next options: Cranelift/LLVM native backend or `indra` debugger multi-frame call stack + `next` source-line stepping.
+M32+ next options: Cranelift/LLVM native backend or `indra` debugger conditional breakpoints / watchpoints + VS Code `debuggers` launch config.
 
 ## Log
+- 2026-12-01: Added `DebugCallFrame` call-stack tracking in `ind-interp` (`call_fn_inner`), multi-frame `stackTrace` + per-frame `scopes`/`variables`/`evaluate` in `indra dap`, and depth-aware source-line `next` (`StepOver`), `stepIn`, and `stepOut` (`dap::tests::dap_multiframe_stack_and_step_out`).
 - 2026-12-01: Added `stmt_lines` source-line tracking to `ind-mir::BasicBlock` (`lower_stmt`), propagated `line` into `ind_interp::DebugFrame`, and implemented exact line breakpoint pausing + live `stackTrace` line reporting in `indra dap` (`dap::tests::dap_hits_line_breakpoint_without_stop_on_entry`).
 - 2026-12-01: Added `ind_interp::run_mir_debug` (`DebugFrame`, `DebugControl`) with per-statement live local variable inspection and wired it into `indra dap` via `Arc<(Mutex<SyncState>, Condvar)>` for real `next`/stepping, `variables`, and `evaluate` (verified with `ans = 42` runtime inspection).
 - 2026-12-01: Added `indra dap` Debug Adapter Protocol stdio server (`initialize`, `launch`, `setBreakpoints`, `configurationDone`, `threads`, `stackTrace`, `scopes`, `variables`, `evaluate`, `next`/`stepIn`/`stepOut`, `continue`, `disconnect`) with `dap::tests::dap_initialize_launch_breakpoints_continue_and_exit`.

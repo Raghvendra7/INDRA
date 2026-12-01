@@ -1,7 +1,7 @@
 //! Interpreter for IND-RA Core 0 (AST and MIR).
 
 pub mod mir;
-pub use mir::{run_mir, run_mir_debug, run_mir_fn, DebugControl, DebugFrame};
+pub use mir::{run_mir, run_mir_debug, run_mir_fn, DebugCallFrame, DebugControl, DebugFrame};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
