@@ -31,7 +31,7 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                 }
                 let id_str = id.unwrap_or_else(|| "null".to_string());
                 let resp = format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"codeActionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}}}}}}}}"
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"codeActionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]}},\"full\":true}}}}}}}}"
                 );
                 write_message(writer, &resp)?;
             }
@@ -206,6 +206,30 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                             .map(|src| code_actions_for_doc(&docs, &uri, src))
                     })
                     .unwrap_or_else(|| "[]".to_string());
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/signatureHelp") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = match (
+                    extract_json_str(&body, "uri"),
+                    extract_json_usize(&body, "line"),
+                    extract_json_usize(&body, "character"),
+                ) {
+                    (Some(uri), Some(line), Some(ch)) => docs
+                        .get(&uri)
+                        .and_then(|src| signature_help_at(&docs, src, line, ch))
+                        .unwrap_or_else(|| "null".to_string()),
+                    _ => "null".to_string(),
+                };
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/semanticTokens/full") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = extract_json_str(&body, "uri")
+                    .and_then(|uri| docs.get(&uri).map(|src| semantic_tokens_full(src)))
+                    .unwrap_or_else(|| "{\"data\":[]}".to_string());
                 let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
                 write_message(writer, &resp)?;
             }
@@ -613,6 +637,247 @@ fn code_actions_for_doc(docs: &HashMap<String, String>, uri: &str, src: &str) ->
         }
     }
     format!("[{}]", actions.join(","))
+}
+
+fn find_fn_signature_params(
+    docs: &HashMap<String, String>,
+    src: &str,
+    callee: &str,
+) -> Option<(String, Vec<String>)> {
+    for doc_src in std::iter::once(src).chain(docs.values().map(String::as_str)) {
+        if let Ok(prog) = ind_syntax::parse(doc_src) {
+            for item in &prog.items {
+                let f = match item {
+                    Item::Fn(f) if f.name == callee => Some(f),
+                    Item::Impl(imp) => imp.methods.iter().find(|m| m.name == callee),
+                    _ => None,
+                };
+                if let Some(f) = f {
+                    let params: Vec<String> = f
+                        .params
+                        .iter()
+                        .map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)))
+                        .collect();
+                    let ret = f
+                        .ret_type
+                        .as_ref()
+                        .map(|r| format!(": {}", format_type_expr(r)))
+                        .unwrap_or_default();
+                    let label = format!("fn {}({}){ret}", f.name, params.join(", "));
+                    return Some((label, params));
+                }
+            }
+        } else {
+            for line in doc_src.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("fn ") {
+                    let name: String = rest.chars().take_while(|c| is_ident_char(*c)).collect();
+                    if name == callee {
+                        if let Some(open) = rest.find('(') {
+                            if let Some(close) = rest[open + 1..].find(')') {
+                                let raw_params = &rest[open + 1..open + 1 + close];
+                                let params: Vec<String> = raw_params
+                                    .split(',')
+                                    .map(|p| p.trim().to_string())
+                                    .filter(|p| !p.is_empty())
+                                    .collect();
+                                let sig = trimmed.split('{').next().unwrap_or(trimmed).trim();
+                                return Some((sig.to_string(), params));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match callee {
+        "print" => Some((
+            "fn print(value: T)".to_string(),
+            vec!["value: T".to_string()],
+        )),
+        "len" => Some((
+            "fn len(x: Collection): Int".to_string(),
+            vec!["x: Collection".to_string()],
+        )),
+        "assert" => Some((
+            "fn assert(cond: Bool, msg?: String)".to_string(),
+            vec!["cond: Bool".to_string(), "msg?: String".to_string()],
+        )),
+        "read_file" => Some((
+            "fn read_file(path: String): Result<String, String>".to_string(),
+            vec!["path: String".to_string()],
+        )),
+        "write_file" => Some((
+            "fn write_file(path: String, content: String): Result<Unit, String>".to_string(),
+            vec!["path: String".to_string(), "content: String".to_string()],
+        )),
+        "tcp_listen" => Some((
+            "fn tcp_listen(addr: String): Result<TcpListener, String>".to_string(),
+            vec!["addr: String".to_string()],
+        )),
+        "tcp_connect" => Some((
+            "fn tcp_connect(addr: String): Result<TcpStream, String>".to_string(),
+            vec!["addr: String".to_string()],
+        )),
+        "parse_int" => Some((
+            "fn parse_int(s: String): Result<Int, String>".to_string(),
+            vec!["s: String".to_string()],
+        )),
+        "json_get" => Some((
+            "fn json_get(json: String, key: String): Result<String, String>".to_string(),
+            vec!["json: String".to_string(), "key: String".to_string()],
+        )),
+        _ => None,
+    }
+}
+
+fn signature_help_at(
+    docs: &HashMap<String, String>,
+    src: &str,
+    line0: usize,
+    char0: usize,
+) -> Option<String> {
+    let line_str = src.lines().nth(line0)?;
+    let chars: Vec<char> = line_str.chars().collect();
+    let mut i = char0.min(chars.len());
+    let mut depth = 0usize;
+    let mut commas = 0usize;
+    let mut open_idx = None;
+    while i > 0 {
+        i -= 1;
+        match chars[i] {
+            ')' => depth += 1,
+            '(' => {
+                if depth == 0 {
+                    open_idx = Some(i);
+                    break;
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => commas += 1,
+            _ => {}
+        }
+    }
+    let open = open_idx?;
+    let mut end = open;
+    while end > 0 && chars[end - 1].is_whitespace() {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && is_ident_char(chars[start - 1]) {
+        start -= 1;
+    }
+    if start == end {
+        return None;
+    }
+    let callee: String = chars[start..end].iter().collect();
+    let (label, params) = find_fn_signature_params(docs, src, &callee)?;
+    let active_param = if params.is_empty() {
+        0
+    } else {
+        commas.min(params.len() - 1)
+    };
+    let param_json: Vec<String> = params
+        .iter()
+        .map(|p| format!("{{\"label\":\"{}\"}}", escape_json(p)))
+        .collect();
+    Some(format!(
+        "{{\"signatures\":[{{\"label\":\"{}\",\"parameters\":[{}]}}],\"activeSignature\":0,\"activeParameter\":{active_param}}}",
+        escape_json(&label),
+        param_json.join(",")
+    ))
+}
+
+fn semantic_tokens_full(src: &str) -> String {
+    use ind_syntax::lexer::TokenKind;
+    let Ok(tokens) = ind_syntax::lexer::lex(src) else {
+        return "{\"data\":[]}".to_string();
+    };
+    let mut data: Vec<usize> = Vec::new();
+    let mut prev_line = 0usize;
+    let mut prev_col = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        let tok_type = match &tok.kind {
+            TokenKind::Fn
+            | TokenKind::Let
+            | TokenKind::Mut
+            | TokenKind::If
+            | TokenKind::Else
+            | TokenKind::While
+            | TokenKind::For
+            | TokenKind::Loop
+            | TokenKind::Break
+            | TokenKind::Continue
+            | TokenKind::Return
+            | TokenKind::Defer
+            | TokenKind::Import
+            | TokenKind::Impl
+            | TokenKind::Trait
+            | TokenKind::Struct
+            | TokenKind::Enum
+            | TokenKind::Match
+            | TokenKind::True
+            | TokenKind::False
+            | TokenKind::Of
+            | TokenKind::In => Some(0usize),
+            TokenKind::Ident(name) => {
+                let next_is_lparen = tokens
+                    .get(idx + 1)
+                    .is_some_and(|t| matches!(t.kind, TokenKind::LParen));
+                let prev_is_fn = idx > 0 && matches!(tokens[idx - 1].kind, TokenKind::Fn);
+                if prev_is_fn || next_is_lparen {
+                    Some(2)
+                } else if name.chars().next().is_some_and(|c| c.is_uppercase()) {
+                    Some(1)
+                } else {
+                    Some(3)
+                }
+            }
+            TokenKind::Int(_) | TokenKind::Float(_) => Some(4),
+            TokenKind::String(_) => Some(5),
+            TokenKind::Eq
+            | TokenKind::EqEq
+            | TokenKind::BangEq
+            | TokenKind::Lt
+            | TokenKind::LtEq
+            | TokenKind::Gt
+            | TokenKind::GtEq
+            | TokenKind::Plus
+            | TokenKind::Minus
+            | TokenKind::Star
+            | TokenKind::Slash
+            | TokenKind::Percent
+            | TokenKind::Bang
+            | TokenKind::AndAnd
+            | TokenKind::OrOr
+            | TokenKind::PipeGt
+            | TokenKind::FatArrow => Some(7),
+            _ => None,
+        };
+        let Some(tt) = tok_type else {
+            continue;
+        };
+        if tok.span.start.line != tok.span.end.line {
+            continue;
+        }
+        let line0 = tok.span.start.line.saturating_sub(1);
+        let col0 = tok.span.start.col.saturating_sub(1);
+        let len = tok.span.end.col.saturating_sub(tok.span.start.col);
+        if len == 0 {
+            continue;
+        }
+        let delta_line = line0.saturating_sub(prev_line);
+        let delta_start = if delta_line == 0 {
+            col0.saturating_sub(prev_col)
+        } else {
+            col0
+        };
+        data.extend([delta_line, delta_start, len, tt, 0]);
+        prev_line = line0;
+        prev_col = col0;
+    }
+    let nums: Vec<String> = data.into_iter().map(|n| n.to_string()).collect();
+    format!("{{\"data\":[{}]}}", nums.join(","))
 }
 
 fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
@@ -1367,5 +1632,27 @@ mod tests {
         let text = String::from_utf8(out).expect("utf8");
         assert!(text.contains("Replace `prnit` with `print`"));
         assert!(text.contains("Format document"));
+    }
+
+    #[test]
+    fn lsp_signature_help_and_semantic_tokens() {
+        let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///sig.ind","text":"fn add(a: Int, b: Int): Int { a + b }\nfn main() {\n    let x = add(1, )\n}"}}}"#;
+        let sig_req = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///sig.ind"},"position":{"line":2,"character":19}}}"#;
+        let sem_req = r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/semanticTokens/full","params":{"textDocument":{"uri":"file:///sig.ind"}}}"#;
+        let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+        let input = format!(
+            "{}{}{}{}",
+            frame(open),
+            frame(sig_req),
+            frame(sem_req),
+            frame(exit)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("fn add(a: Int, b: Int): Int"));
+        assert!(text.contains("\"activeParameter\":1"));
+        assert!(text.contains("\"data\":["));
     }
 }
