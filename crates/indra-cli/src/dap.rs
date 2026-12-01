@@ -1,8 +1,11 @@
-//! Minimal Debug Adapter Protocol (DAP) stdio server for IND-RA.
+//! Debug Adapter Protocol (DAP) stdio server with live MIR stepping and variable inspection.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
+use ind_interp::{DebugControl, DebugFrame};
 use ind_syntax::ast::Item;
 
 pub fn run_stdio() {
@@ -11,6 +14,38 @@ pub fn run_stdio() {
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
     let _ = serve(&mut reader, &mut writer);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeMode {
+    None,
+    Step,
+    Continue,
+    Stop,
+}
+
+struct SyncState {
+    paused: bool,
+    finished: bool,
+    exit_code: i64,
+    error_output: Option<String>,
+    resume: ResumeMode,
+    step_once: bool,
+    live_frame: Option<DebugFrame>,
+}
+
+impl Default for SyncState {
+    fn default() -> Self {
+        Self {
+            paused: false,
+            finished: false,
+            exit_code: 0,
+            error_output: None,
+            resume: ResumeMode::None,
+            step_once: false,
+            live_frame: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -22,8 +57,9 @@ struct DebugSession {
     stop_on_entry: bool,
     breakpoints: HashMap<String, Vec<usize>>,
     current_line: usize,
-    running: bool,
     terminated: bool,
+    sync: Option<Arc<(Mutex<SyncState>, Condvar)>>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl DebugSession {
@@ -112,7 +148,6 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                             extract_json_bool(&body, "stopOnEntry").unwrap_or(false);
                         sess.current_line =
                             find_main_line(sess.program_src.as_deref().unwrap_or(""));
-                        sess.running = true;
                         sess.terminated = false;
                         sess.send_response(writer, req_seq, "launch", true, "{}")?;
                     }
@@ -144,22 +179,13 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
             }
             "configurationDone" => {
                 sess.send_response(writer, req_seq, "configurationDone", true, "{}")?;
-                if sess.stop_on_entry {
-                    sess.send_event(
-                        writer,
-                        "stopped",
-                        "{\"reason\":\"entry\",\"threadId\":1,\"allThreadsStopped\":true}",
-                    )?;
-                } else if let Some(bp_line) = first_matching_breakpoint(&sess) {
-                    sess.current_line = bp_line;
-                    sess.send_event(
-                        writer,
-                        "stopped",
-                        "{\"reason\":\"breakpoint\",\"threadId\":1,\"allThreadsStopped\":true}",
-                    )?;
+                start_debug_worker(&mut sess);
+                let reason = if sess.stop_on_entry {
+                    "entry"
                 } else {
-                    finish_execution(&mut sess, writer)?;
-                }
+                    "breakpoint"
+                };
+                wait_for_pause_or_exit(&mut sess, writer, reason)?;
             }
             "threads" => {
                 sess.send_response(
@@ -172,14 +198,26 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
             }
             "stackTrace" => {
                 let path = sess.program_path.as_deref().unwrap_or("main.ind");
-                let name = std::path::Path::new(path)
+                let file_name = std::path::Path::new(path)
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("main.ind");
+                let fn_name = sess
+                    .sync
+                    .as_ref()
+                    .and_then(|s| {
+                        s.0.lock()
+                            .unwrap()
+                            .live_frame
+                            .as_ref()
+                            .map(|f| f.fn_name.clone())
+                    })
+                    .unwrap_or_else(|| "main".to_string());
                 let line = sess.current_line.max(1);
                 let body_str = format!(
-                    "{{\"stackFrames\":[{{\"id\":1,\"name\":\"main\",\"source\":{{\"name\":\"{}\",\"path\":\"{}\"}},\"line\":{line},\"column\":1}}],\"totalFrames\":1}}",
-                    escape_json(name),
+                    "{{\"stackFrames\":[{{\"id\":1,\"name\":\"{}\",\"source\":{{\"name\":\"{}\",\"path\":\"{}\"}},\"line\":{line},\"column\":1}}],\"totalFrames\":1}}",
+                    escape_json(&fn_name),
+                    escape_json(file_name),
                     escape_json(path)
                 );
                 sess.send_response(writer, req_seq, "stackTrace", true, &body_str)?;
@@ -194,7 +232,7 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                 )?;
             }
             "variables" => {
-                let vars = collect_scope_variables(sess.program_src.as_deref().unwrap_or(""));
+                let vars = collect_live_variables(&sess);
                 sess.send_response(
                     writer,
                     req_seq,
@@ -205,7 +243,7 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
             }
             "evaluate" => {
                 let expr = extract_json_str(&body, "expression").unwrap_or_default();
-                let result = evaluate_expr(sess.program_src.as_deref().unwrap_or(""), &expr);
+                let result = evaluate_live_expr(&sess, &expr);
                 sess.send_response(
                     writer,
                     req_seq,
@@ -220,20 +258,8 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
             "next" | "stepIn" | "stepOut" => {
                 sess.current_line += 1;
                 sess.send_response(writer, req_seq, &cmd, true, "{}")?;
-                let total_lines = sess
-                    .program_src
-                    .as_deref()
-                    .map(|s| s.lines().count())
-                    .unwrap_or(1);
-                if sess.current_line <= total_lines {
-                    sess.send_event(
-                        writer,
-                        "stopped",
-                        "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}",
-                    )?;
-                } else {
-                    finish_execution(&mut sess, writer)?;
-                }
+                resume_worker(&sess, ResumeMode::Step);
+                wait_for_pause_or_exit(&mut sess, writer, "step")?;
             }
             "continue" => {
                 sess.send_response(
@@ -243,9 +269,14 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                     true,
                     "{\"allThreadsContinued\":true}",
                 )?;
-                finish_execution(&mut sess, writer)?;
+                resume_worker(&sess, ResumeMode::Continue);
+                wait_for_pause_or_exit(&mut sess, writer, "breakpoint")?;
             }
             "disconnect" | "terminate" => {
+                resume_worker(&sess, ResumeMode::Stop);
+                if let Some(handle) = sess.worker.take() {
+                    let _ = handle.join();
+                }
                 sess.send_response(writer, req_seq, &cmd, true, "{}")?;
                 if !sess.terminated {
                     sess.terminated = true;
@@ -257,6 +288,160 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                 sess.send_response(writer, req_seq, &cmd, true, "{}")?;
             }
         }
+    }
+    if let Some(handle) = sess.worker.take() {
+        resume_worker(&sess, ResumeMode::Stop);
+        let _ = handle.join();
+    }
+    Ok(())
+}
+
+fn start_debug_worker(sess: &mut DebugSession) {
+    let Some(src) = sess.program_src.clone() else {
+        return;
+    };
+    let args = sess.program_args.clone();
+    let stop_on_entry = sess.stop_on_entry;
+    let sync = Arc::new((
+        Mutex::new(SyncState {
+            step_once: stop_on_entry,
+            ..SyncState::default()
+        }),
+        Condvar::new(),
+    ));
+    sess.sync = Some(sync.clone());
+    let handle = std::thread::spawn(move || {
+        let (lock, cv) = &*sync;
+        let ast = match ind_syntax::parse(&src) {
+            Ok(p) => p,
+            Err(e) => {
+                let mut st = lock.lock().unwrap();
+                st.exit_code = 1;
+                st.error_output = Some(e.message);
+                st.finished = true;
+                cv.notify_all();
+                return;
+            }
+        };
+        let diags = ind_types::check(&ast);
+        if !diags.is_empty() {
+            let msg = diags
+                .into_iter()
+                .map(|d| {
+                    format!(
+                        "{}:{}: {}: {}",
+                        d.span.start.line, d.span.start.col, d.code, d.message
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut st = lock.lock().unwrap();
+            st.exit_code = 1;
+            st.error_output = Some(msg);
+            st.finished = true;
+            cv.notify_all();
+            return;
+        }
+        let mir = match ind_mir::lower(&ast) {
+            Ok(m) => m,
+            Err(e) => {
+                let mut st = lock.lock().unwrap();
+                st.exit_code = 1;
+                st.error_output = Some(e);
+                st.finished = true;
+                cv.notify_all();
+                return;
+            }
+        };
+        let res = ind_interp::run_mir_debug(&mir, &args, |frame| {
+            let mut st = lock.lock().unwrap();
+            if st.step_once {
+                st.paused = true;
+                st.resume = ResumeMode::None;
+                st.live_frame = Some(frame.clone());
+                cv.notify_all();
+                while st.resume == ResumeMode::None {
+                    st = cv.wait(st).unwrap();
+                }
+                st.paused = false;
+                match st.resume {
+                    ResumeMode::Step => {
+                        st.step_once = true;
+                        DebugControl::Continue
+                    }
+                    ResumeMode::Continue => {
+                        st.step_once = false;
+                        DebugControl::Continue
+                    }
+                    ResumeMode::Stop | ResumeMode::None => DebugControl::Stop,
+                }
+            } else {
+                DebugControl::Continue
+            }
+        });
+        let mut st = lock.lock().unwrap();
+        match res {
+            Ok(()) => st.exit_code = 0,
+            Err(e) => {
+                st.exit_code = if e.is_panic { 101 } else { 1 };
+                st.error_output = Some(e.message);
+            }
+        }
+        st.finished = true;
+        cv.notify_all();
+    });
+    sess.worker = Some(handle);
+}
+
+fn resume_worker(sess: &DebugSession, mode: ResumeMode) {
+    if let Some(sync) = &sess.sync {
+        let (lock, cv) = &**sync;
+        let mut st = lock.lock().unwrap();
+        st.paused = false;
+        st.resume = mode;
+        cv.notify_all();
+    }
+}
+
+fn wait_for_pause_or_exit<W: Write>(
+    sess: &mut DebugSession,
+    writer: &mut W,
+    stop_reason: &str,
+) -> io::Result<()> {
+    let Some(sync) = sess.sync.clone() else {
+        return Ok(());
+    };
+    let (lock, cv) = &*sync;
+    let mut st = lock.lock().unwrap();
+    while !st.paused && !st.finished {
+        st = cv.wait(st).unwrap();
+    }
+    let paused = st.paused;
+    let finished = st.finished;
+    let exit_code = st.exit_code;
+    let err_out = st.error_output.take();
+    drop(st);
+
+    if paused && !finished {
+        sess.send_event(
+            writer,
+            "stopped",
+            &format!("{{\"reason\":\"{stop_reason}\",\"threadId\":1,\"allThreadsStopped\":true}}"),
+        )?;
+    } else if finished && !sess.terminated {
+        if let Some(msg) = err_out {
+            sess.send_event(
+                writer,
+                "output",
+                &format!(
+                    "{{\"category\":\"stderr\",\"output\":\"{}\"}}",
+                    escape_json(&format!("{msg}\n"))
+                ),
+            )?;
+        }
+        sess.terminated = true;
+        sess.send_event(writer, "exited", &format!("{{\"exitCode\":{exit_code}}}"))?;
+        sess.send_event(writer, "terminated", "{}")?;
     }
     Ok(())
 }
@@ -274,115 +459,38 @@ fn find_main_line(src: &str) -> usize {
     1
 }
 
-fn first_matching_breakpoint(sess: &DebugSession) -> Option<usize> {
-    let path = sess.program_path.as_deref()?;
-    let bps = sess.breakpoints.get(path)?;
-    bps.iter().copied().min()
-}
-
-fn collect_scope_variables(src: &str) -> String {
-    let mut vars = Vec::new();
-    if let Ok(prog) = ind_syntax::parse(src) {
-        for item in &prog.items {
-            if let Item::Fn(f) = item {
-                if f.name == "main" {
-                    for stmt in &f.body.stmts {
-                        if let ind_syntax::ast::Stmt::Let { name, .. } = stmt {
-                            vars.push(format!(
-                                "{{\"name\":\"{}\",\"value\":\"<local>\",\"variablesReference\":0}}",
-                                escape_json(name)
-                            ));
-                        }
-                    }
-                }
-            }
+fn collect_live_variables(sess: &DebugSession) -> String {
+    if let Some(sync) = &sess.sync {
+        let st = sync.0.lock().unwrap();
+        if let Some(frame) = &st.live_frame {
+            return frame
+                .locals
+                .iter()
+                .map(|(name, val)| {
+                    format!(
+                        "{{\"name\":\"{}\",\"value\":\"{}\",\"variablesReference\":0}}",
+                        escape_json(name),
+                        escape_json(val)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
         }
     }
-    vars.join(",")
+    String::new()
 }
 
-fn evaluate_expr(src: &str, expr: &str) -> String {
+fn evaluate_live_expr(sess: &DebugSession, expr: &str) -> String {
     let trimmed = expr.trim();
-    if let Ok(prog) = ind_syntax::parse(src) {
-        for item in &prog.items {
-            if let Item::Fn(f) = item {
-                if f.name == trimmed {
-                    return format!("<fn {}>", f.name);
-                }
-                if f.name == "main" {
-                    for stmt in &f.body.stmts {
-                        if let ind_syntax::ast::Stmt::Let { name, value, .. } = stmt {
-                            if name == trimmed {
-                                return format!("{value:?}");
-                            }
-                        }
-                    }
-                }
+    if let Some(sync) = &sess.sync {
+        let st = sync.0.lock().unwrap();
+        if let Some(frame) = &st.live_frame {
+            if let Some((_, val)) = frame.locals.iter().find(|(n, _)| n == trimmed) {
+                return val.clone();
             }
         }
     }
     format!("<expr {trimmed}>")
-}
-
-fn finish_execution<W: Write>(sess: &mut DebugSession, writer: &mut W) -> io::Result<()> {
-    if sess.terminated {
-        return Ok(());
-    }
-    let mut exit_code = 0i64;
-    if let Some(src) = &sess.program_src {
-        match ind_syntax::parse(src) {
-            Ok(prog) => {
-                let diags = ind_types::check(&prog);
-                if !diags.is_empty() {
-                    exit_code = 1;
-                    for d in diags {
-                        let msg = format!(
-                            "{}:{}: {}: {}\n",
-                            d.span.start.line, d.span.start.col, d.code, d.message
-                        );
-                        sess.send_event(
-                            writer,
-                            "output",
-                            &format!(
-                                "{{\"category\":\"stderr\",\"output\":\"{}\"}}",
-                                escape_json(&msg)
-                            ),
-                        )?;
-                    }
-                } else if let Ok(mir) = ind_mir::lower(&prog) {
-                    if let Err(e) = ind_interp::run_mir(&mir, &sess.program_args) {
-                        exit_code = if e.is_panic { 101 } else { 1 };
-                        let msg = format!("{}\n", e.message);
-                        sess.send_event(
-                            writer,
-                            "output",
-                            &format!(
-                                "{{\"category\":\"stderr\",\"output\":\"{}\"}}",
-                                escape_json(&msg)
-                            ),
-                        )?;
-                    }
-                }
-            }
-            Err(e) => {
-                exit_code = 1;
-                let msg = format!("{}\n", e.message);
-                sess.send_event(
-                    writer,
-                    "output",
-                    &format!(
-                        "{{\"category\":\"stderr\",\"output\":\"{}\"}}",
-                        escape_json(&msg)
-                    ),
-                )?;
-            }
-        }
-    }
-    sess.terminated = true;
-    sess.running = false;
-    sess.send_event(writer, "exited", &format!("{{\"exitCode\":{exit_code}}}"))?;
-    sess.send_event(writer, "terminated", "{}")?;
-    Ok(())
 }
 
 fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
@@ -536,21 +644,25 @@ mod tests {
             prog_str
         );
         let cfg = r#"{"seq":4,"type":"request","command":"configurationDone"}"#;
-        let threads = r#"{"seq":5,"type":"request","command":"threads"}"#;
+        let next1 = r#"{"seq":5,"type":"request","command":"next","arguments":{"threadId":1}}"#;
+        let next2 = r#"{"seq":6,"type":"request","command":"next","arguments":{"threadId":1}}"#;
+        let threads = r#"{"seq":7,"type":"request","command":"threads"}"#;
         let stack =
-            r#"{"seq":6,"type":"request","command":"stackTrace","arguments":{"threadId":1}}"#;
-        let scopes = r#"{"seq":7,"type":"request","command":"scopes","arguments":{"frameId":1}}"#;
-        let vars = r#"{"seq":8,"type":"request","command":"variables","arguments":{"variablesReference":1}}"#;
-        let eval = r#"{"seq":9,"type":"request","command":"evaluate","arguments":{"expression":"ans","frameId":1}}"#;
-        let cont = r#"{"seq":10,"type":"request","command":"continue","arguments":{"threadId":1}}"#;
-        let disc = r#"{"seq":11,"type":"request","command":"disconnect"}"#;
+            r#"{"seq":8,"type":"request","command":"stackTrace","arguments":{"threadId":1}}"#;
+        let scopes = r#"{"seq":9,"type":"request","command":"scopes","arguments":{"frameId":1}}"#;
+        let vars = r#"{"seq":10,"type":"request","command":"variables","arguments":{"variablesReference":1}}"#;
+        let eval = r#"{"seq":11,"type":"request","command":"evaluate","arguments":{"expression":"ans","frameId":1}}"#;
+        let cont = r#"{"seq":12,"type":"request","command":"continue","arguments":{"threadId":1}}"#;
+        let disc = r#"{"seq":13,"type":"request","command":"disconnect"}"#;
 
         let input = format!(
-            "{}{}{}{}{}{}{}{}{}{}{}",
+            "{}{}{}{}{}{}{}{}{}{}{}{}{}",
             frame(init),
             frame(&launch),
             frame(&bps),
             frame(cfg),
+            frame(next1),
+            frame(next2),
             frame(threads),
             frame(stack),
             frame(scopes),
@@ -566,8 +678,10 @@ mod tests {
         assert!(text.contains("\"event\":\"initialized\""));
         assert!(text.contains("\"verified\":true,\"line\":2"));
         assert!(text.contains("\"reason\":\"entry\""));
+        assert!(text.contains("\"reason\":\"step\""));
         assert!(text.contains("\"name\":\"main\""));
-        assert!(text.contains("\"name\":\"ans\""));
+        assert!(text.contains("\"name\":\"ans\",\"value\":\"42\""));
+        assert!(text.contains("\"result\":\"42\""));
         assert!(text.contains("\"event\":\"exited\",\"body\":{\"exitCode\":0}"));
         assert!(text.contains("\"event\":\"terminated\""));
 

@@ -8,8 +8,48 @@ use ind_syntax::ast::UnaryOp;
 
 use crate::{eval_binary, RuntimeError, Value};
 
+#[derive(Debug, Clone)]
+pub struct DebugFrame {
+    pub fn_name: String,
+    pub block: usize,
+    pub stmt_idx: usize,
+    pub locals: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebugControl {
+    Continue,
+    Stop,
+}
+
 pub fn run_mir(program: &MirProgram, args: &[String]) -> Result<(), RuntimeError> {
     run_mir_fn(program, "main", args)
+}
+
+pub fn run_mir_debug<F>(
+    program: &MirProgram,
+    args: &[String],
+    mut hook: F,
+) -> Result<(), RuntimeError>
+where
+    F: FnMut(&DebugFrame) -> DebugControl,
+{
+    let mut functions = HashMap::new();
+    for f in &program.functions {
+        functions.insert(f.name.clone(), f);
+    }
+    let entry_fn = functions
+        .get("main")
+        .copied()
+        .ok_or_else(|| RuntimeError::err("missing `main` function"))?;
+    let mut interp = MirInterp {
+        program,
+        functions,
+        cli_args: args.to_vec(),
+        debug: Some(&mut hook),
+    };
+    let _ = interp.call_fn(entry_fn, Vec::new())?;
+    Ok(())
 }
 
 pub fn run_mir_fn(
@@ -25,23 +65,25 @@ pub fn run_mir_fn(
         .get(fn_name)
         .copied()
         .ok_or_else(|| RuntimeError::err(format!("missing `{fn_name}` function")))?;
-    let interp = MirInterp {
+    let mut interp = MirInterp {
         program,
         functions,
         cli_args: args.to_vec(),
+        debug: None,
     };
     let _ = interp.call_fn(entry_fn, Vec::new())?;
     Ok(())
 }
 
-struct MirInterp<'a> {
+struct MirInterp<'a, 'd> {
     program: &'a MirProgram,
     functions: HashMap<String, &'a MirFn>,
     cli_args: Vec<String>,
+    debug: Option<&'d mut dyn FnMut(&DebugFrame) -> DebugControl>,
 }
 
-impl<'a> MirInterp<'a> {
-    fn call_fn(&self, func: &MirFn, args: Vec<Value>) -> Result<Value, RuntimeError> {
+impl<'a, 'd> MirInterp<'a, 'd> {
+    fn call_fn(&mut self, func: &MirFn, args: Vec<Value>) -> Result<Value, RuntimeError> {
         let mut locals = vec![Value::Unit; func.locals.len()];
         for ((id, _), val) in func.params.iter().zip(args) {
             locals[id.0] = val;
@@ -49,7 +91,26 @@ impl<'a> MirInterp<'a> {
         let mut bb = 0usize;
         loop {
             let block = &func.blocks[bb];
-            for stmt in &block.stmts {
+            for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
+                if let Some(hook) = self.debug.as_deref_mut() {
+                    let mut live = Vec::new();
+                    for (idx, loc) in func.locals.iter().enumerate() {
+                        if let Some(name) = &loc.name {
+                            if !name.starts_with('_') {
+                                live.push((name.clone(), format!("{}", locals[idx])));
+                            }
+                        }
+                    }
+                    let frame = DebugFrame {
+                        fn_name: func.name.clone(),
+                        block: bb,
+                        stmt_idx,
+                        locals: live,
+                    };
+                    if hook(&frame) == DebugControl::Stop {
+                        return Err(RuntimeError::err("debug session aborted"));
+                    }
+                }
                 match stmt {
                     MirStmt::Assign(id, rval) => {
                         locals[id.0] = self.eval_rvalue(rval, &locals)?;
@@ -164,7 +225,7 @@ impl<'a> MirInterp<'a> {
         }
     }
 
-    fn eval_call(&self, callee: &str, arg_vals: Vec<Value>) -> Result<Value, RuntimeError> {
+    fn eval_call(&mut self, callee: &str, arg_vals: Vec<Value>) -> Result<Value, RuntimeError> {
         match callee {
             "args" => {
                 let items = self.cli_args.iter().cloned().map(Value::String).collect();
@@ -1061,10 +1122,11 @@ impl<'a> MirInterp<'a> {
                         .get(&func)
                         .copied()
                         .ok_or_else(|| RuntimeError::err(format!("unknown closure `{func}`")))?;
-                    let interp = MirInterp {
+                    let mut interp = MirInterp {
                         program: &prog_cloned,
                         functions,
                         cli_args,
+                        debug: None,
                     };
                     interp.call_fn(target, captures)
                 });
