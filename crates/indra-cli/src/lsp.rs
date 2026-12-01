@@ -31,7 +31,7 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                 }
                 let id_str = id.unwrap_or_else(|| "null".to_string());
                 let resp = format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}}}}}}}}"
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"codeActionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}}}}}}}}"
                 );
                 write_message(writer, &resp)?;
             }
@@ -153,6 +153,59 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                         .unwrap_or_else(|| "[]".to_string()),
                     _ => "[]".to_string(),
                 };
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/prepareRename") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = match (
+                    extract_json_str(&body, "uri"),
+                    extract_json_usize(&body, "line"),
+                    extract_json_usize(&body, "character"),
+                ) {
+                    (Some(uri), Some(line), Some(ch)) => docs
+                        .get(&uri)
+                        .and_then(|src| prepare_rename(src, line, ch))
+                        .unwrap_or_else(|| "null".to_string()),
+                    _ => "null".to_string(),
+                };
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/rename") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = match (
+                    extract_json_str(&body, "uri"),
+                    extract_json_usize(&body, "line"),
+                    extract_json_usize(&body, "character"),
+                    extract_json_str(&body, "newName"),
+                ) {
+                    (Some(uri), Some(line), Some(ch), Some(new_name)) => docs
+                        .get(&uri)
+                        .and_then(|src| {
+                            rename_across_workspace(
+                                &docs,
+                                workspace_root.as_deref(),
+                                src,
+                                line,
+                                ch,
+                                &new_name,
+                            )
+                        })
+                        .unwrap_or_else(|| "null".to_string()),
+                    _ => "null".to_string(),
+                };
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/codeAction") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = extract_json_str(&body, "uri")
+                    .and_then(|uri| {
+                        docs.get(&uri)
+                            .map(|src| code_actions_for_doc(&docs, &uri, src))
+                    })
+                    .unwrap_or_else(|| "[]".to_string());
                 let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
                 write_message(writer, &resp)?;
             }
@@ -329,6 +382,237 @@ fn find_references(
         }
     }
     format!("[{}]", locs.join(","))
+}
+
+fn is_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "fn" | "let"
+            | "mut"
+            | "if"
+            | "else"
+            | "match"
+            | "while"
+            | "for"
+            | "loop"
+            | "break"
+            | "continue"
+            | "return"
+            | "struct"
+            | "enum"
+            | "trait"
+            | "impl"
+            | "import"
+            | "defer"
+            | "true"
+            | "false"
+    )
+}
+
+fn is_valid_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_alphabetic() || first == '_') && chars.all(is_ident_char) && !is_keyword(s)
+}
+
+fn word_range_at(src: &str, line0: usize, char0: usize) -> Option<(String, usize, usize)> {
+    let target_line = src.lines().nth(line0)?;
+    let chars: Vec<char> = target_line.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let idx = char0.min(chars.len().saturating_sub(1));
+    let mut start = idx;
+    while start > 0 && is_ident_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx;
+    while end < chars.len() && is_ident_char(chars[end]) {
+        end += 1;
+    }
+    if start == end {
+        None
+    } else {
+        Some((chars[start..end].iter().collect(), start, end))
+    }
+}
+
+fn prepare_rename(src: &str, line0: usize, char0: usize) -> Option<String> {
+    let (ident, start, end) = word_range_at(src, line0, char0)?;
+    if is_keyword(&ident) {
+        return None;
+    }
+    Some(format!(
+        "{{\"range\":{{\"start\":{{\"line\":{line0},\"character\":{start}}},\"end\":{{\"line\":{line0},\"character\":{end}}}}},\"placeholder\":\"{}\"}}",
+        escape_json(&ident)
+    ))
+}
+
+fn collect_ident_edits(src: &str, ident: &str, new_name: &str) -> Vec<String> {
+    let mut edits = Vec::new();
+    if let Ok(tokens) = ind_syntax::lexer::lex(src) {
+        for tok in tokens {
+            if let ind_syntax::lexer::TokenKind::Ident(name) = tok.kind {
+                if name == ident {
+                    edits.push(format!(
+                        "{{\"range\":{},\"newText\":\"{}\"}}",
+                        format_lsp_range(tok.span),
+                        escape_json(new_name)
+                    ));
+                }
+            }
+        }
+    }
+    edits
+}
+
+fn rename_across_workspace(
+    docs: &HashMap<String, String>,
+    workspace_root: Option<&std::path::Path>,
+    src: &str,
+    line0: usize,
+    char0: usize,
+    new_name: &str,
+) -> Option<String> {
+    if !is_valid_ident(new_name) {
+        return None;
+    }
+    let ident = word_at(src, line0, char0)?;
+    if is_keyword(&ident) {
+        return None;
+    }
+    let mut changes: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (uri, doc_src) in docs {
+        let edits = collect_ident_edits(doc_src, &ident, new_name);
+        if !edits.is_empty() {
+            changes.insert(uri.clone(), edits);
+        }
+    }
+    if let Some(root) = workspace_root {
+        let mut files = Vec::new();
+        collect_ind_files(root, &mut files);
+        for file in files {
+            let f_uri = format!("file://{}", file.display());
+            if docs.contains_key(&f_uri) {
+                continue;
+            }
+            if let Ok(f_src) = std::fs::read_to_string(&file) {
+                let edits = collect_ident_edits(&f_src, &ident, new_name);
+                if !edits.is_empty() {
+                    changes.insert(f_uri, edits);
+                }
+            }
+        }
+    }
+    let entries: Vec<String> = changes
+        .into_iter()
+        .map(|(uri, edits)| format!("\"{}\":[{}]", escape_json(&uri), edits.join(",")))
+        .collect();
+    Some(format!("{{\"changes\":{{{}}}}}", entries.join(",")))
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0; b_chars.len() + 1];
+    for (i, ca) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in b_chars.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            curr[j + 1] = (curr[j] + 1).min(prev[j + 1] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+fn code_actions_for_doc(docs: &HashMap<String, String>, uri: &str, src: &str) -> String {
+    let mut actions = Vec::new();
+    if let Ok(prog) = ind_syntax::parse(src) {
+        let formatted = ind_syntax::format_program(&prog);
+        if formatted != src {
+            let end_line = src.lines().count();
+            let end_char = src.lines().last().map(|l| l.chars().count()).unwrap_or(0);
+            actions.push(format!(
+                "{{\"title\":\"Format document\",\"kind\":\"source.fixAll\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{end_line},\"character\":{end_char}}}}},\"newText\":\"{}\"}}]}}}}}}",
+                escape_json(uri),
+                escape_json(&formatted)
+            ));
+        }
+
+        let mut candidates: Vec<String> = [
+            "print",
+            "len",
+            "assert",
+            "read_stdin",
+            "read_file",
+            "write_file",
+            "append_file",
+            "remove_file",
+            "create_dir",
+            "file_exists",
+            "list_dir",
+            "exec",
+            "exit",
+            "now_ms",
+            "sleep_ms",
+            "abs",
+            "min",
+            "max",
+            "parse_int",
+            "parse_float",
+            "int_to_float",
+            "float_to_int",
+            "env_var",
+            "json_get",
+            "tcp_listen",
+            "tcp_connect",
+            "spawn",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        for doc_src in std::iter::once(src).chain(docs.values().map(String::as_str)) {
+            if let Ok(p) = ind_syntax::parse(doc_src) {
+                for item in &p.items {
+                    match item {
+                        Item::Fn(f) => candidates.push(f.name.clone()),
+                        Item::Struct(s) => candidates.push(s.name.clone()),
+                        Item::Enum(e) => candidates.push(e.name.clone()),
+                        Item::Trait(t) => candidates.push(t.name.clone()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        for diag in ind_types::check(&prog) {
+            if diag.code == "E0001" {
+                if let Some(unknown) = diag.message.split('`').nth(1) {
+                    if let Some(best) = candidates
+                        .iter()
+                        .filter(|c| *c != unknown)
+                        .min_by_key(|c| levenshtein(unknown, c))
+                        .filter(|c| levenshtein(unknown, c) <= 2)
+                    {
+                        actions.push(format!(
+                            "{{\"title\":\"Replace `{}` with `{}`\",\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{},\"newText\":\"{}\"}}]}}}}}}",
+                            escape_json(unknown),
+                            escape_json(best),
+                            escape_json(uri),
+                            format_lsp_range(diag.span),
+                            escape_json(best)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    format!("[{}]", actions.join(","))
 }
 
 fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
@@ -1044,5 +1328,44 @@ mod tests {
         assert!(text.contains(
             "\"uri\":\"file:///ws/main.ind\",\"range\":{\"start\":{\"line\":1,\"character\":10}"
         ));
+    }
+
+    #[test]
+    fn lsp_rename_and_prepare_rename() {
+        let open_lib = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///ws/lib.ind","text":"fn old_name(x: Int): Int { x + 1 }"}}}"#;
+        let open_main = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///ws/main.ind","text":"fn main() {\n    print(old_name(5))\n}"}}}"#;
+        let prep_req = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/prepareRename","params":{"textDocument":{"uri":"file:///ws/main.ind"},"position":{"line":1,"character":12}}}"#;
+        let ren_req = r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///ws/main.ind"},"position":{"line":1,"character":12},"newName":"new_name"}}"#;
+        let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+        let input = format!(
+            "{}{}{}{}{}",
+            frame(open_lib),
+            frame(open_main),
+            frame(prep_req),
+            frame(ren_req),
+            frame(exit)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"placeholder\":\"old_name\""));
+        assert!(text.contains("\"file:///ws/lib.ind\":[{\"range\":"));
+        assert!(text.contains("\"file:///ws/main.ind\":[{\"range\":"));
+        assert!(text.contains("\"newText\":\"new_name\""));
+    }
+
+    #[test]
+    fn lsp_code_action_quickfix_and_format() {
+        let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///typo.ind","text":"fn main() { prnit(1) }"}}}"#;
+        let act_req = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///typo.ind"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":22}},"context":{"diagnostics":[]}}}"#;
+        let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+        let input = format!("{}{}{}", frame(open), frame(act_req), frame(exit));
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("Replace `prnit` with `print`"));
+        assert!(text.contains("Format document"));
     }
 }
