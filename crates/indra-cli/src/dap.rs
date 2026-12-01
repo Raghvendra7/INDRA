@@ -148,7 +148,7 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                     req_seq,
                     "initialize",
                     true,
-                    "{\"supportsConfigurationDoneRequest\":true,\"supportsEvaluateForHovers\":true,\"supportsConditionalBreakpoints\":true,\"supportsHitConditionalBreakpoints\":true,\"supportsSetVariable\":true,\"supportsDataBreakpoints\":true,\"supportsExceptionInfoRequest\":true,\"supportsRestartRequest\":true,\"supportsLoadedSourcesRequest\":true,\"supportsTerminateThreadsRequest\":true,\"exceptionBreakpointFilters\":[{\"filter\":\"panic\",\"label\":\"Panics & assert failures\",\"default\":true},{\"filter\":\"err\",\"label\":\"Result::Err values\",\"default\":false}],\"supportsFunctionBreakpoints\":false,\"supportsStepBack\":false}",
+                    "{\"supportsConfigurationDoneRequest\":true,\"supportsEvaluateForHovers\":true,\"supportsConditionalBreakpoints\":true,\"supportsHitConditionalBreakpoints\":true,\"supportsSetVariable\":true,\"supportsDataBreakpoints\":true,\"supportsExceptionInfoRequest\":true,\"supportsRestartRequest\":true,\"supportsLoadedSourcesRequest\":true,\"supportsTerminateThreadsRequest\":true,\"supportsCompletionsRequest\":true,\"supportsBreakpointLocationsRequest\":true,\"exceptionBreakpointFilters\":[{\"filter\":\"panic\",\"label\":\"Panics & assert failures\",\"default\":true},{\"filter\":\"err\",\"label\":\"Result::Err values\",\"default\":false}],\"supportsFunctionBreakpoints\":false,\"supportsStepBack\":false}",
                 )?;
                 sess.send_event(writer, "initialized", "{}")?;
             }
@@ -455,6 +455,57 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                     sess.terminated = true;
                     sess.send_event(writer, "terminated", "{}")?;
                 }
+            }
+            "source" => {
+                let path = extract_json_str(&body, "path")
+                    .or_else(|| sess.program_path.clone())
+                    .unwrap_or_default();
+                let content = std::fs::read_to_string(&path)
+                    .ok()
+                    .or_else(|| sess.program_src.clone())
+                    .unwrap_or_default();
+                sess.send_response(
+                    writer,
+                    req_seq,
+                    "source",
+                    true,
+                    &format!(
+                        "{{\"content\":\"{}\",\"mimeType\":\"text/x-indra\"}}",
+                        escape_json(&content)
+                    ),
+                )?;
+            }
+            "completions" => {
+                let text = extract_json_str(&body, "text").unwrap_or_default();
+                let frame_id = extract_json_usize(&body, "frameId").unwrap_or(1).max(1);
+                let targets = collect_dap_completions(&sess, frame_id, &text);
+                sess.send_response(
+                    writer,
+                    req_seq,
+                    "completions",
+                    true,
+                    &format!("{{\"targets\":[{targets}]}}"),
+                )?;
+            }
+            "breakpointLocations" => {
+                let path = extract_json_str(&body, "path")
+                    .or_else(|| sess.program_path.clone())
+                    .unwrap_or_default();
+                let start_line = extract_json_usize(&body, "line").unwrap_or(1);
+                let end_line = extract_json_usize(&body, "endLine").unwrap_or(usize::MAX);
+                let locs = collect_breakpoint_locations(
+                    &path,
+                    sess.program_src.as_deref(),
+                    start_line,
+                    end_line,
+                );
+                sess.send_response(
+                    writer,
+                    req_seq,
+                    "breakpointLocations",
+                    true,
+                    &format!("{{\"breakpoints\":[{locs}]}}"),
+                )?;
             }
             "next" => {
                 sess.current_line += 1;
@@ -818,6 +869,114 @@ fn collect_loaded_sources(sess: &DebugSession) -> String {
                 escape_json(&p)
             )
         })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn collect_dap_completions(sess: &DebugSession, frame_id: usize, text: &str) -> String {
+    let prefix: String = text
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let mut items: Vec<(String, &str)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(sync) = &sess.sync {
+        let st = sync.0.lock().unwrap();
+        if let Some(frame) = &st.live_frame {
+            let locals = frame
+                .stack
+                .get(frame_id.saturating_sub(1))
+                .map(|cf| &cf.locals)
+                .unwrap_or(&frame.locals);
+            for (name, _) in locals {
+                if name.starts_with(&prefix) && seen.insert(name.clone()) {
+                    items.push((name.clone(), "variable"));
+                }
+            }
+        }
+    }
+    if let Some(src) = &sess.program_src {
+        if let Ok(prog) = ind_syntax::parse(src) {
+            for item in &prog.items {
+                if let Item::Fn(f) = item {
+                    if f.name.starts_with(&prefix) && seen.insert(f.name.clone()) {
+                        items.push((f.name.clone(), "function"));
+                    }
+                }
+            }
+        }
+    }
+    for b in ["print", "len", "assert", "parse_int", "read_file"] {
+        if b.starts_with(&prefix) && seen.insert(b.to_string()) {
+            items.push((b.to_string(), "function"));
+        }
+    }
+    items
+        .into_iter()
+        .map(|(label, kind)| {
+            format!(
+                "{{\"label\":\"{}\",\"type\":\"{kind}\"}}",
+                escape_json(&label)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn collect_stmt_lines_in_block(block: &ind_syntax::ast::Block, out: &mut Vec<usize>) {
+    use ind_syntax::ast::Stmt;
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { span, .. }
+            | Stmt::LetStruct { span, .. }
+            | Stmt::Assign { span, .. }
+            | Stmt::Return { span, .. } => out.push(span.start.line),
+            Stmt::While { span, body, .. }
+            | Stmt::For { span, body, .. }
+            | Stmt::Loop { span, body, .. } => {
+                out.push(span.start.line);
+                collect_stmt_lines_in_block(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_breakpoint_locations(
+    path: &str,
+    fallback_src: Option<&str>,
+    start_line: usize,
+    end_line: usize,
+) -> String {
+    let src = std::fs::read_to_string(path)
+        .ok()
+        .or_else(|| fallback_src.map(str::to_string))
+        .unwrap_or_default();
+    let Ok(prog) = ind_syntax::parse(&src) else {
+        return String::new();
+    };
+    let mut lines = Vec::new();
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) => collect_stmt_lines_in_block(&f.body, &mut lines),
+            Item::Impl(imp) => {
+                for m in &imp.methods {
+                    collect_stmt_lines_in_block(&m.body, &mut lines);
+                }
+            }
+            _ => {}
+        }
+    }
+    lines.sort_unstable();
+    lines.dedup();
+    lines
+        .into_iter()
+        .filter(|&l| l >= start_line && l <= end_line)
+        .map(|l| format!("{{\"line\":{l}}}"))
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -1501,6 +1660,54 @@ mod tests {
         assert!(text.contains("\"command\":\"restart\",\"success\":true"));
         assert!(text.contains("\"command\":\"terminateThreads\",\"success\":true"));
         assert!(text.contains("\"event\":\"terminated\""));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dap_source_completions_and_breakpoint_locations() {
+        let dir = std::env::temp_dir().join(format!("indra_dap_src_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let prog = dir.join("app.ind");
+        std::fs::write(&prog, "fn helper(): Int { 1 }\nfn main() {\n    let counter = 9\n    let next_val = counter + 1\n}\n")
+            .expect("write prog");
+        let prog_str = prog.to_string_lossy();
+
+        let init = r#"{"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"indra"}}"#;
+        let launch = format!(
+            "{{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{{\"program\":\"{}\",\"stopOnEntry\":true}}}}",
+            prog_str
+        );
+        let cfg = r#"{"seq":3,"type":"request","command":"configurationDone"}"#;
+        let src_req = format!(
+            "{{\"seq\":4,\"type\":\"request\",\"command\":\"source\",\"arguments\":{{\"source\":{{\"path\":\"{}\"}}}}}}",
+            prog_str
+        );
+        let comp_req = r#"{"seq":5,"type":"request","command":"completions","arguments":{"frameId":1,"text":"cou","column":4}}"#;
+        let bp_locs = format!(
+            "{{\"seq\":6,\"type\":\"request\",\"command\":\"breakpointLocations\",\"arguments\":{{\"source\":{{\"path\":\"{}\"}},\"line\":1,\"endLine\":5}}}}",
+            prog_str
+        );
+        let disc = r#"{"seq":7,"type":"request","command":"disconnect"}"#;
+
+        let input = format!(
+            "{}{}{}{}{}{}{}",
+            frame(init),
+            frame(&launch),
+            frame(cfg),
+            frame(&src_req),
+            frame(comp_req),
+            frame(&bp_locs),
+            frame(disc)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("dap serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"mimeType\":\"text/x-indra\""));
+        assert!(text.contains("\"label\":\"counter\",\"type\":\"variable\""));
+        assert!(text.contains("{\"line\":3},{\"line\":4}"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
