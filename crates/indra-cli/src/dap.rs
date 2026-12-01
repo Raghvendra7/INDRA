@@ -31,11 +31,14 @@ struct SyncState {
     finished: bool,
     exit_code: i64,
     error_output: Option<String>,
+    stop_reason: String,
     resume: ResumeMode,
     step_once: bool,
     step_target_depth: Option<usize>,
     step_from_line: usize,
     live_frame: Option<DebugFrame>,
+    pending_sets: Vec<(String, String)>,
+    watch_vars: Vec<String>,
 }
 
 impl Default for SyncState {
@@ -45,11 +48,14 @@ impl Default for SyncState {
             finished: false,
             exit_code: 0,
             error_output: None,
+            stop_reason: "breakpoint".to_string(),
             resume: ResumeMode::None,
             step_once: false,
             step_target_depth: None,
             step_from_line: 0,
             live_frame: None,
+            pending_sets: Vec::new(),
+            watch_vars: Vec::new(),
         }
     }
 }
@@ -70,6 +76,7 @@ struct DebugSession {
     program_args: Vec<String>,
     stop_on_entry: bool,
     breakpoints: HashMap<String, Vec<LineBreakpoint>>,
+    watch_vars: Vec<String>,
     current_line: usize,
     terminated: bool,
     sync: Option<Arc<(Mutex<SyncState>, Condvar)>>,
@@ -136,7 +143,7 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                     req_seq,
                     "initialize",
                     true,
-                    "{\"supportsConfigurationDoneRequest\":true,\"supportsEvaluateForHovers\":true,\"supportsConditionalBreakpoints\":true,\"supportsHitConditionalBreakpoints\":true,\"supportsFunctionBreakpoints\":false,\"supportsStepBack\":false}",
+                    "{\"supportsConfigurationDoneRequest\":true,\"supportsEvaluateForHovers\":true,\"supportsConditionalBreakpoints\":true,\"supportsHitConditionalBreakpoints\":true,\"supportsSetVariable\":true,\"supportsDataBreakpoints\":true,\"supportsFunctionBreakpoints\":false,\"supportsStepBack\":false}",
                 )?;
                 sess.send_event(writer, "initialized", "{}")?;
             }
@@ -304,6 +311,70 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                     ),
                 )?;
             }
+            "setVariable" => {
+                let name = extract_json_str(&body, "name").unwrap_or_default();
+                let value = extract_json_str(&body, "value").unwrap_or_default();
+                if let Some(sync) = &sess.sync {
+                    let mut st = sync.0.lock().unwrap();
+                    st.pending_sets.push((name.clone(), value.clone()));
+                    if let Some(frame) = &mut st.live_frame {
+                        for (ln, lv) in &mut frame.locals {
+                            if ln == &name {
+                                *lv = value.clone();
+                            }
+                        }
+                        for cf in &mut frame.stack {
+                            for (ln, lv) in &mut cf.locals {
+                                if ln == &name {
+                                    *lv = value.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                sess.send_response(
+                    writer,
+                    req_seq,
+                    "setVariable",
+                    true,
+                    &format!(
+                        "{{\"value\":\"{}\",\"variablesReference\":0}}",
+                        escape_json(&value)
+                    ),
+                )?;
+            }
+            "dataBreakpointInfo" => {
+                let name = extract_json_str(&body, "name").unwrap_or_default();
+                sess.send_response(
+                    writer,
+                    req_seq,
+                    "dataBreakpointInfo",
+                    true,
+                    &format!(
+                        "{{\"dataId\":\"{}\",\"description\":\"Watch `{}`\",\"accessTypes\":[\"write\"]}}",
+                        escape_json(&name),
+                        escape_json(&name)
+                    ),
+                )?;
+            }
+            "setDataBreakpoints" => {
+                let watch_ids = parse_data_breakpoints(&body);
+                let resp_bps: Vec<String> = watch_ids
+                    .iter()
+                    .map(|_| "{\"verified\":true}".to_string())
+                    .collect();
+                sess.watch_vars = watch_ids.clone();
+                if let Some(sync) = &sess.sync {
+                    sync.0.lock().unwrap().watch_vars = watch_ids;
+                }
+                sess.send_response(
+                    writer,
+                    req_seq,
+                    "setDataBreakpoints",
+                    true,
+                    &format!("{{\"breakpoints\":[{}]}}", resp_bps.join(",")),
+                )?;
+            }
             "next" => {
                 sess.current_line += 1;
                 sess.send_response(writer, req_seq, &cmd, true, "{}")?;
@@ -362,6 +433,7 @@ fn start_debug_worker(sess: &mut DebugSession) {
     };
     let args = sess.program_args.clone();
     let stop_on_entry = sess.stop_on_entry;
+    let watch_vars = sess.watch_vars.clone();
     let mut bp_list: Vec<LineBreakpoint> = sess
         .program_path
         .as_deref()
@@ -371,6 +443,7 @@ fn start_debug_worker(sess: &mut DebugSession) {
     let sync = Arc::new((
         Mutex::new(SyncState {
             step_once: stop_on_entry,
+            watch_vars,
             ..SyncState::default()
         }),
         Condvar::new(),
@@ -420,7 +493,8 @@ fn start_debug_worker(sess: &mut DebugSession) {
             }
         };
         let mut last_bp_line: Option<usize> = None;
-        let res = ind_interp::run_mir_debug(&mir, &args, |frame| {
+        let mut prev_locals: HashMap<String, String> = HashMap::new();
+        let res = ind_interp::run_mir_debug(&mir, &args, |frame, mutations| {
             let mut st = lock.lock().unwrap();
             let depth = frame.stack.len().max(1);
             if frame.line > 0 && last_bp_line.is_some_and(|l| l != frame.line) {
@@ -443,6 +517,17 @@ fn start_debug_worker(sess: &mut DebugSession) {
                     }
                 }
             }
+            let mut hit_watch = false;
+            for (ln, lv) in &frame.locals {
+                if st.watch_vars.iter().any(|w| w == ln)
+                    && prev_locals
+                        .get(ln)
+                        .is_some_and(|old| old != "()" && old != lv)
+                {
+                    hit_watch = true;
+                }
+                prev_locals.insert(ln.clone(), lv.clone());
+            }
             let hit_step = if st.step_once {
                 match st.step_target_depth {
                     None => true,
@@ -455,10 +540,17 @@ fn start_debug_worker(sess: &mut DebugSession) {
             } else {
                 false
             };
-            if hit_step || hit_bp {
+            if hit_step || hit_bp || hit_watch {
                 if hit_bp {
                     last_bp_line = Some(frame.line);
                 }
+                st.stop_reason = if hit_watch {
+                    "data breakpoint".to_string()
+                } else if hit_bp {
+                    "breakpoint".to_string()
+                } else {
+                    "step".to_string()
+                };
                 st.paused = true;
                 st.resume = ResumeMode::None;
                 st.live_frame = Some(frame.clone());
@@ -468,6 +560,12 @@ fn start_debug_worker(sess: &mut DebugSession) {
                 }
                 st.paused = false;
                 st.step_from_line = frame.line;
+                if !st.pending_sets.is_empty() {
+                    for (mn, mv) in st.pending_sets.drain(..) {
+                        prev_locals.insert(mn.clone(), mv.clone());
+                        mutations.push((mn, mv));
+                    }
+                }
                 match st.resume {
                     ResumeMode::StepIn => {
                         st.step_once = true;
@@ -535,6 +633,11 @@ fn wait_for_pause_or_exit<W: Write>(
     let paused = st.paused;
     let finished = st.finished;
     let exit_code = st.exit_code;
+    let reason = if stop_reason == "entry" || st.stop_reason.is_empty() {
+        stop_reason.to_string()
+    } else {
+        st.stop_reason.clone()
+    };
     let err_out = st.error_output.take();
     drop(st);
 
@@ -542,7 +645,7 @@ fn wait_for_pause_or_exit<W: Write>(
         sess.send_event(
             writer,
             "stopped",
-            &format!("{{\"reason\":\"{stop_reason}\",\"threadId\":1,\"allThreadsStopped\":true}}"),
+            &format!("{{\"reason\":\"{reason}\",\"threadId\":1,\"allThreadsStopped\":true}}"),
         )?;
     } else if finished && !sess.terminated {
         if let Some(msg) = err_out {
@@ -767,6 +870,34 @@ fn parse_source_breakpoints(json: &str) -> Vec<LineBreakpoint> {
                 hit_count: 0,
                 target_hits,
             });
+        }
+        cur = &cur[obj_start + obj_end + 1..];
+    }
+    out
+}
+
+fn parse_data_breakpoints(json: &str) -> Vec<String> {
+    let needle = "\"breakpoints\"";
+    let Some(idx) = json.find(needle) else {
+        return Vec::new();
+    };
+    let rest = &json[idx + needle.len()..];
+    let Some(open) = rest.find('[') else {
+        return Vec::new();
+    };
+    let Some(close) = rest[open..].find(']') else {
+        return Vec::new();
+    };
+    let arr = &rest[open + 1..open + close];
+    let mut out = Vec::new();
+    let mut cur = arr;
+    while let Some(obj_start) = cur.find('{') {
+        let Some(obj_end) = cur[obj_start..].find('}') else {
+            break;
+        };
+        let obj = &cur[obj_start..=obj_start + obj_end];
+        if let Some(id) = extract_json_str(obj, "dataId") {
+            out.push(id);
         }
         cur = &cur[obj_start + obj_end + 1..];
     }
@@ -1044,6 +1175,65 @@ mod tests {
         let text = String::from_utf8(out).expect("utf8");
         assert!(text.contains("\"reason\":\"breakpoint\""));
         assert!(text.contains("\"result\":\"3\""));
+        assert!(text.contains("\"event\":\"exited\",\"body\":{\"exitCode\":0}"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dap_set_variable_and_data_watchpoint() {
+        let dir = std::env::temp_dir().join(format!("indra_dap_watch_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let prog = dir.join("watch.ind");
+        std::fs::write(
+            &prog,
+            "fn main() {\n    let mut x = 10\n    let mut y = 1\n    y = x + 5\n    let z = y * 2\n}\n",
+        )
+        .expect("write prog");
+        let prog_str = prog.to_string_lossy();
+
+        let init = r#"{"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"indra"}}"#;
+        let launch = format!(
+            "{{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{{\"program\":\"{}\",\"stopOnEntry\":false}}}}",
+            prog_str
+        );
+        let bps = format!(
+            "{{\"seq\":3,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{{\"source\":{{\"path\":\"{}\"}},\"lines\":[4]}}}}",
+            prog_str
+        );
+        let db_info = r#"{"seq":4,"type":"request","command":"dataBreakpointInfo","arguments":{"variablesReference":1,"name":"y"}}"#;
+        let db_set = r#"{"seq":5,"type":"request","command":"setDataBreakpoints","arguments":{"breakpoints":[{"dataId":"y","accessType":"write"}]}}"#;
+        let cfg = r#"{"seq":6,"type":"request","command":"configurationDone"}"#;
+        let set_var = r#"{"seq":7,"type":"request","command":"setVariable","arguments":{"variablesReference":1,"name":"x","value":"100"}}"#;
+        let cont1 = r#"{"seq":8,"type":"request","command":"continue","arguments":{"threadId":1}}"#;
+        let eval_y = r#"{"seq":9,"type":"request","command":"evaluate","arguments":{"expression":"y","frameId":1}}"#;
+        let cont2 =
+            r#"{"seq":10,"type":"request","command":"continue","arguments":{"threadId":1}}"#;
+        let disc = r#"{"seq":11,"type":"request","command":"disconnect"}"#;
+
+        let input = format!(
+            "{}{}{}{}{}{}{}{}{}{}{}",
+            frame(init),
+            frame(&launch),
+            frame(&bps),
+            frame(db_info),
+            frame(db_set),
+            frame(cfg),
+            frame(set_var),
+            frame(cont1),
+            frame(eval_y),
+            frame(cont2),
+            frame(disc)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("dap serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"dataId\":\"y\""));
+        assert!(text.contains("\"value\":\"100\""));
+        assert!(text.contains("\"reason\":\"data breakpoint\""));
+        assert!(text.contains("\"result\":\"105\""));
         assert!(text.contains("\"event\":\"exited\",\"body\":{\"exitCode\":0}"));
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -35,13 +35,44 @@ pub fn run_mir(program: &MirProgram, args: &[String]) -> Result<(), RuntimeError
     run_mir_fn(program, "main", args)
 }
 
+fn parse_debug_value(raw: &str, existing: &Value) -> Value {
+    let s = raw.trim();
+    match existing {
+        Value::Int(_) => s
+            .parse::<i64>()
+            .map(Value::Int)
+            .unwrap_or_else(|_| existing.clone()),
+        Value::Float(_) => s
+            .parse::<f64>()
+            .map(Value::Float)
+            .unwrap_or_else(|_| existing.clone()),
+        Value::Bool(_) => match s {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            _ => existing.clone(),
+        },
+        Value::String(_) => Value::String(s.trim_matches('"').to_string()),
+        _ => {
+            if let Ok(i) = s.parse::<i64>() {
+                Value::Int(i)
+            } else if s == "true" {
+                Value::Bool(true)
+            } else if s == "false" {
+                Value::Bool(false)
+            } else {
+                Value::String(s.trim_matches('"').to_string())
+            }
+        }
+    }
+}
+
 pub fn run_mir_debug<F>(
     program: &MirProgram,
     args: &[String],
     mut hook: F,
 ) -> Result<(), RuntimeError>
 where
-    F: FnMut(&DebugFrame) -> DebugControl,
+    F: FnMut(&DebugFrame, &mut Vec<(String, String)>) -> DebugControl,
 {
     let mut functions = HashMap::new();
     for f in &program.functions {
@@ -86,11 +117,13 @@ pub fn run_mir_fn(
     Ok(())
 }
 
+type DebugHook<'d> = &'d mut dyn FnMut(&DebugFrame, &mut Vec<(String, String)>) -> DebugControl;
+
 struct MirInterp<'a, 'd> {
     program: &'a MirProgram,
     functions: HashMap<String, &'a MirFn>,
     cli_args: Vec<String>,
-    debug: Option<&'d mut dyn FnMut(&DebugFrame) -> DebugControl>,
+    debug: Option<DebugHook<'d>>,
     debug_stack: Vec<DebugCallFrame>,
 }
 
@@ -145,7 +178,16 @@ impl<'a, 'd> MirInterp<'a, 'd> {
                         stack,
                     };
                     if let Some(hook) = self.debug.as_deref_mut() {
-                        if hook(&frame) == DebugControl::Stop {
+                        let mut mutations = Vec::new();
+                        let ctrl = hook(&frame, &mut mutations);
+                        for (mname, mval) in mutations {
+                            for (idx, loc) in func.locals.iter().enumerate() {
+                                if loc.name.as_deref() == Some(mname.as_str()) {
+                                    locals[idx] = parse_debug_value(&mval, &locals[idx]);
+                                }
+                            }
+                        }
+                        if ctrl == DebugControl::Stop {
                             return Err(RuntimeError::err("debug session aborted"));
                         }
                     }
