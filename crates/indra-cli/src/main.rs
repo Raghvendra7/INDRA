@@ -1,5 +1,6 @@
 //! `indra` command line entry point.
 
+mod dap;
 mod lsp;
 mod repl;
 
@@ -123,6 +124,7 @@ fn main() {
         }
         "repl" => repl::run_stdio(),
         "lsp" => lsp::run_stdio(),
+        "dap" => dap::run_stdio(),
         "test" => {
             if let Some(path) = args.get(1) {
                 cmd_test(path);
@@ -161,6 +163,7 @@ Commands:
   doc [file.ind]               Generate markdown documentation from /// and //@ comments
   repl                         Start interactive REPL
   lsp                          Start Language Server Protocol stdio server
+  dap                          Start Debug Adapter Protocol stdio server
   help, --help                 Show this help message
   version, --version           Print version",
         env!("CARGO_PKG_VERSION")
