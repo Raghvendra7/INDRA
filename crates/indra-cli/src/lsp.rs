@@ -31,7 +31,7 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                 }
                 let id_str = id.unwrap_or_else(|| "null".to_string());
                 let resp = format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"codeActionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]}},\"full\":true}}}}}}}}"
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"codeActionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]}},\"full\":true}},\"inlayHintProvider\":true,\"foldingRangeProvider\":true}}}}}}"
                 );
                 write_message(writer, &resp)?;
             }
@@ -230,6 +230,22 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
                 let result = extract_json_str(&body, "uri")
                     .and_then(|uri| docs.get(&uri).map(|src| semantic_tokens_full(src)))
                     .unwrap_or_else(|| "{\"data\":[]}".to_string());
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/inlayHint") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = extract_json_str(&body, "uri")
+                    .and_then(|uri| docs.get(&uri).map(|src| inlay_hints_for_doc(&docs, src)))
+                    .unwrap_or_else(|| "[]".to_string());
+                let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
+                write_message(writer, &resp)?;
+            }
+            Some("textDocument/foldingRange") => {
+                let id_str = id.unwrap_or_else(|| "null".to_string());
+                let result = extract_json_str(&body, "uri")
+                    .and_then(|uri| docs.get(&uri).map(|src| folding_ranges_for_doc(src)))
+                    .unwrap_or_else(|| "[]".to_string());
                 let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{result}}}");
                 write_message(writer, &resp)?;
             }
@@ -878,6 +894,246 @@ fn semantic_tokens_full(src: &str) -> String {
     }
     let nums: Vec<String> = data.into_iter().map(|n| n.to_string()).collect();
     format!("{{\"data\":[{}]}}", nums.join(","))
+}
+
+fn infer_hint_type(
+    expr: &ind_syntax::ast::Expr,
+    fn_rets: &HashMap<String, String>,
+) -> Option<String> {
+    use ind_syntax::ast::Expr;
+    match expr {
+        Expr::Int(_, _) => Some("Int".to_string()),
+        Expr::Float(_, _) => Some("Float".to_string()),
+        Expr::Bool(_, _) => Some("Bool".to_string()),
+        Expr::String(_, _) => Some("String".to_string()),
+        Expr::List(items, _) => {
+            let elem = items
+                .first()
+                .and_then(|e| infer_hint_type(e, fn_rets))
+                .unwrap_or_else(|| "_".to_string());
+            Some(format!("List<{elem}>"))
+        }
+        Expr::StructLit { name, .. } => Some(name.clone()),
+        Expr::Call { callee, .. } => {
+            if let Expr::Ident(name, _) = callee.as_ref() {
+                if let Some(r) = fn_rets.get(name) {
+                    return Some(r.clone());
+                }
+                return match name.as_str() {
+                    "read_file" | "read_stdin" | "json_get" => {
+                        Some("Result<String, String>".to_string())
+                    }
+                    "parse_int" => Some("Result<Int, String>".to_string()),
+                    "parse_float" => Some("Result<Float, String>".to_string()),
+                    "tcp_listen" => Some("Result<TcpListener, String>".to_string()),
+                    "tcp_connect" => Some("Result<TcpStream, String>".to_string()),
+                    "env_var" => Some("Option<String>".to_string()),
+                    "len" | "now_ms" | "abs" | "min" | "max" | "float_to_int" => {
+                        Some("Int".to_string())
+                    }
+                    "int_to_float" => Some("Float".to_string()),
+                    "file_exists" => Some("Bool".to_string()),
+                    _ => None,
+                };
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn expr_start_pos(expr: &ind_syntax::ast::Expr) -> Option<(usize, usize)> {
+    use ind_syntax::ast::Expr;
+    let sp = match expr {
+        Expr::Int(_, sp)
+        | Expr::Float(_, sp)
+        | Expr::Bool(_, sp)
+        | Expr::String(_, sp)
+        | Expr::Ident(_, sp)
+        | Expr::List(_, sp) => *sp,
+        Expr::Block(b) => b.span,
+        Expr::StructLit { span, .. }
+        | Expr::Call { span, .. }
+        | Expr::Binary { span, .. }
+        | Expr::Unary { span, .. }
+        | Expr::Field { span, .. }
+        | Expr::Index { span, .. }
+        | Expr::Lambda { span, .. }
+        | Expr::Try { span, .. }
+        | Expr::If { span, .. }
+        | Expr::Match { span, .. } => *span,
+    };
+    Some((
+        sp.start.line.saturating_sub(1),
+        sp.start.col.saturating_sub(1),
+    ))
+}
+
+fn collect_stmt_hints(
+    stmt: &ind_syntax::ast::Stmt,
+    fn_rets: &HashMap<String, String>,
+    fn_params: &HashMap<String, Vec<String>>,
+    hints: &mut Vec<String>,
+) {
+    use ind_syntax::ast::Stmt;
+    match stmt {
+        Stmt::Let {
+            name_span,
+            ty: None,
+            value,
+            ..
+        } => {
+            if let Some(inferred) = infer_hint_type(value, fn_rets) {
+                let line0 = name_span.end.line.saturating_sub(1);
+                let col0 = name_span.end.col.saturating_sub(1);
+                hints.push(format!(
+                    "{{\"position\":{{\"line\":{line0},\"character\":{col0}}},\"label\":\": {}\",\"kind\":1}}",
+                    escape_json(&inferred)
+                ));
+            }
+            collect_expr_hints(value, fn_params, hints);
+        }
+        Stmt::Let { value, .. }
+        | Stmt::LetStruct { value, .. }
+        | Stmt::Assign { value, .. }
+        | Stmt::Expr(value)
+        | Stmt::Defer(value) => collect_expr_hints(value, fn_params, hints),
+        Stmt::Return {
+            value: Some(value), ..
+        } => collect_expr_hints(value, fn_params, hints),
+        Stmt::While { cond, body, .. } => {
+            collect_expr_hints(cond, fn_params, hints);
+            for s in &body.stmts {
+                collect_stmt_hints(s, fn_rets, fn_params, hints);
+            }
+        }
+        Stmt::For { body, .. } | Stmt::Loop { body, .. } => {
+            for s in &body.stmts {
+                collect_stmt_hints(s, fn_rets, fn_params, hints);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_expr_hints(
+    expr: &ind_syntax::ast::Expr,
+    fn_params: &HashMap<String, Vec<String>>,
+    hints: &mut Vec<String>,
+) {
+    use ind_syntax::ast::Expr;
+    if let Expr::Call { callee, args, .. } = expr {
+        if let Expr::Ident(name, _) = callee.as_ref() {
+            if args.len() >= 2 {
+                if let Some(pnames) = fn_params.get(name) {
+                    for (arg, pname) in args.iter().zip(pnames.iter()) {
+                        if let Some((l0, c0)) = expr_start_pos(arg) {
+                            hints.push(format!(
+                                "{{\"position\":{{\"line\":{l0},\"character\":{c0}}},\"label\":\"{}: \",\"kind\":2}}",
+                                escape_json(pname)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for arg in args {
+            collect_expr_hints(arg, fn_params, hints);
+        }
+    }
+}
+
+fn inlay_hints_for_doc(docs: &HashMap<String, String>, src: &str) -> String {
+    let Ok(prog) = ind_syntax::parse(src) else {
+        return "[]".to_string();
+    };
+    let mut fn_rets = HashMap::new();
+    let mut fn_params: HashMap<String, Vec<String>> = HashMap::new();
+    for doc_src in std::iter::once(src).chain(docs.values().map(String::as_str)) {
+        if let Ok(p) = ind_syntax::parse(doc_src) {
+            for item in &p.items {
+                if let Item::Fn(f) = item {
+                    if let Some(ret) = &f.ret_type {
+                        fn_rets.insert(f.name.clone(), format_type_expr(ret));
+                    }
+                    fn_params.insert(
+                        f.name.clone(),
+                        f.params.iter().map(|pm| pm.name.clone()).collect(),
+                    );
+                }
+            }
+        }
+    }
+    let mut hints = Vec::new();
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) => {
+                for stmt in &f.body.stmts {
+                    collect_stmt_hints(stmt, &fn_rets, &fn_params, &mut hints);
+                }
+                if let Some(tail) = &f.body.tail {
+                    collect_expr_hints(tail, &fn_params, &mut hints);
+                }
+            }
+            Item::Impl(imp) => {
+                for m in &imp.methods {
+                    for stmt in &m.body.stmts {
+                        collect_stmt_hints(stmt, &fn_rets, &fn_params, &mut hints);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    format!("[{}]", hints.join(","))
+}
+
+fn folding_ranges_for_doc(src: &str) -> String {
+    use ind_syntax::lexer::TokenKind;
+    let mut ranges = Vec::new();
+    if let Ok(tokens) = ind_syntax::lexer::lex(src) {
+        let mut stack: Vec<usize> = Vec::new();
+        for tok in tokens {
+            match tok.kind {
+                TokenKind::LBrace => stack.push(tok.span.start.line.saturating_sub(1)),
+                TokenKind::RBrace => {
+                    if let Some(start_line) = stack.pop() {
+                        let end_line = tok.span.start.line.saturating_sub(1);
+                        if end_line > start_line {
+                            ranges.push(format!(
+                                "{{\"startLine\":{start_line},\"endLine\":{end_line},\"kind\":\"region\"}}"
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut comment_start: Option<usize> = None;
+    let mut last_comment = 0usize;
+    for (idx, line) in src.lines().enumerate() {
+        if line.trim_start().starts_with("//") {
+            if comment_start.is_none() {
+                comment_start = Some(idx);
+            }
+            last_comment = idx;
+        } else if let Some(cs) = comment_start.take() {
+            if last_comment > cs {
+                ranges.push(format!(
+                    "{{\"startLine\":{cs},\"endLine\":{last_comment},\"kind\":\"comment\"}}"
+                ));
+            }
+        }
+    }
+    if let Some(cs) = comment_start {
+        if last_comment > cs {
+            ranges.push(format!(
+                "{{\"startLine\":{cs},\"endLine\":{last_comment},\"kind\":\"comment\"}}"
+            ));
+        }
+    }
+    format!("[{}]", ranges.join(","))
 }
 
 fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
@@ -1654,5 +1910,28 @@ mod tests {
         assert!(text.contains("fn add(a: Int, b: Int): Int"));
         assert!(text.contains("\"activeParameter\":1"));
         assert!(text.contains("\"data\":["));
+    }
+
+    #[test]
+    fn lsp_inlay_hints_and_folding_ranges() {
+        let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///hints.ind","text":"// line 1\n// line 2\nfn sum(a: Int, b: Int): Int {\n    a + b\n}\nfn main() {\n    let x = sum(1, 2)\n}"}}}"#;
+        let hint_req = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///hints.ind"},"range":{"start":{"line":0,"character":0},"end":{"line":7,"character":1}}}}"#;
+        let fold_req = r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/foldingRange","params":{"textDocument":{"uri":"file:///hints.ind"}}}"#;
+        let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+        let input = format!(
+            "{}{}{}{}",
+            frame(open),
+            frame(hint_req),
+            frame(fold_req),
+            frame(exit)
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve(&mut reader, &mut out).expect("serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"label\":\": Int\""));
+        assert!(text.contains("\"label\":\"a: \""));
+        assert!(text.contains("\"kind\":\"region\""));
+        assert!(text.contains("\"kind\":\"comment\""));
     }
 }
