@@ -3,6 +3,7 @@
   "displayName": "IND-RA Language Support",
   "description": "Syntax highlighting, LSP integration, and test/run commands for the IND-RA programming language.",
   "version": "0.1.0",
+  "license": "MIT",
   "publisher": "indra-lang",
   "engines": {
     "vscode": "^1.85.0"
